@@ -35,7 +35,7 @@ func appendIndent(buf: *arena_util.ArenaBuf, level: i64, tabSize: i64, insertSpa
     let li: i64 = 0
     while li < level {
         if insertSpaces {
-            let ts: usize = if tabSize > 0 : usize(tabSize) ?: usize(4)
+            let ts: usize = if tabSize > 0 : usize(tabSize) ? usize(4)
             appendSpaces(buf, ts)
         } else {
             buf.push(u8(9))
@@ -75,7 +75,7 @@ func scanLine(line: string, startsInBlock: bool) LineScan {
     let i: usize = 0
     while i < n {
         let ch: u8 = lp[i]
-        let next: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+        let next: u8 = if i + 1 < n : lp[i + 1] ? u8(0)
 
         if inBlock {
             if ch == u8(42) && next == u8(47) {
@@ -180,7 +180,7 @@ func normalizeCodeLine(scratch: *mem.Arena, line: string) string {
 
     while i < n {
         let ch: u8 = lp[i]
-        let next: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+        let next: u8 = if i + 1 < n : lp[i + 1] ? u8(0)
 
         if inStr {
             out.push(ch)
@@ -227,7 +227,7 @@ func normalizeCodeLine(scratch: *mem.Arena, line: string) string {
             i = i + 2
             while i < n {
                 let bch: u8 = lp[i]
-                let bnxt: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+                let bnxt: u8 = if i + 1 < n : lp[i + 1] ? u8(0)
                 out.push(bch)
                 if bch == u8(42) && bnxt == u8(47) {
                     out.push(bnxt)
@@ -388,7 +388,7 @@ func findTrailingLineComment(line: string) usize {
     let i: usize = 0
     while i < n {
         let ch: u8 = lp[i]
-        let next: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+        let next: u8 = if i + 1 < n : lp[i + 1] ? u8(0)
         if inBlock {
             if ch == u8(42) && next == u8(47) {
                 inBlock = false

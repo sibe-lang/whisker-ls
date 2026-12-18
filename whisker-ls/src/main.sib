@@ -116,8 +116,8 @@ func getPosOffset(docText: string, posOpt: ?*json.JsonValue, defaultOff: usize) 
     let posObj: *json.JsonValue = posOpt
     lineOpt := posObj.getInt("line")
     charOpt := posObj.getInt("character")
-    let line: i64 = if lineOpt != null : lineOpt ?: 0
-    let ch: i64 = if charOpt != null : charOpt ?: 0
+    let line: i64 = if lineOpt != null : lineOpt ? 0
+    let ch: i64 = if charOpt != null : charOpt ? 0
     if line < 0 { line = 0 }
     if ch < 0 { ch = 0 }
     bytes.lspPosToOffset(docText, usize(line), usize(ch))
@@ -198,7 +198,7 @@ func buildInitializeResult() json.JsonValue {
 
     let info: json.JsonValue = json.objectVal()
     info.objSet("name", json.strVal("whisker-ls"))
-    info.objSet("version", json.strVal("0.1.0"))
+    info.objSet("version", json.strVal("0.1.1"))
 
     let res: json.JsonValue = json.objectVal()
     res.objSet("capabilities", caps)
@@ -432,7 +432,7 @@ func main() {
             scratch.reset()
             wsArena.destroy()
             scratch.destroy()
-            os.exit(if shutdownRequested : 0 ?: 1)
+            os.exit(if shutdownRequested : 0 ? 1)
         }
 
         if method == "textDocument/didOpen" {
@@ -447,7 +447,7 @@ func main() {
                     if uriOpt != null && textOpt != null {
                         let uri: string = uriOpt
                         let text: string = textOpt
-                        let ver: i64 = if verOpt != null : verOpt ?: 0
+                        let ver: i64 = if verOpt != null : verOpt ? 0
                         if hasPending && pendingUri != uri {
                             flushPendingDiag(scratch, wsArena, diagList, v, wsIdx, pendingUri, pendingVer)
                             hasPending = false
@@ -480,7 +480,7 @@ func main() {
                     verOpt := td.getInt("version")
                     if uriOpt != null {
                         let uri: string = uriOpt
-                        let ver: i64 = if verOpt != null : verOpt ?: 0
+                        let ver: i64 = if verOpt != null : verOpt ? 0
                         let prevOpt: ?*vfs.VfsDoc = v.findByUri(uri)
                         let staleChange: bool = false
                         if prevOpt != null {

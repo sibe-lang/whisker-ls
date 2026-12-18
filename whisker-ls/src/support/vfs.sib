@@ -190,7 +190,7 @@ pub impl Vfs {
                     if slOpt != null && scOpt != null && elOpt != null && ecOpt != null {
                         sOff := bytes.lspPosToOffset(curText, usize(slOpt), usize(scOpt))
                         eOff := bytes.lspPosToOffset(curText, usize(elOpt), usize(ecOpt))
-                        realEnd := if eOff < sOff : sOff ?: eOff
+                        realEnd := if eOff < sOff : sOff ? eOff
                         let buf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, bytes.strLen(curText) + bytes.strLen(replText) + 16)
                         buf.appendSlice(curText, 0, sOff)
                         buf.appendStr(replText)

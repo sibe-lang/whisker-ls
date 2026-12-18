@@ -147,7 +147,7 @@ func lookupKeyword(s: string) i32 {
 func pushDiag(arena: *mem.Arena, diags: *arena_util.ArenaList, start: usize, end: usize, sev: i32, code: string, msg: string) {
     d := arena_util.arenaAllocRaw(arena, sizeof(DiagItem)) as *DiagItem
     d.start = start
-    d.end = if end > start : end ?: start + 1
+    d.end = if end > start : end ? start + 1
     d.severity = sev
     d.code = code
     d.message = msg
@@ -246,7 +246,7 @@ pub {
             start := pos
             col := (pos - lineStart) + 1
             ch := p[pos]
-            curDoc := if docBuf.len() > 0 : docBuf.toString() ?: ""
+            curDoc := if docBuf.len() > 0 : docBuf.toString() ? ""
             docBuf.clear()
 
             if isIdentStart(ch) {

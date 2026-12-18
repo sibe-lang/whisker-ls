@@ -226,7 +226,7 @@ impl WorkspaceIndex {
                 ss.pkg = pkgName
                 ss.ownerType = ""
                 ss.typeStr = ss.name
-                ss.sig = arena_util.arenaConcat(a, if sd.isPub : "pub struct " ?: "struct ", ss.name)
+                ss.sig = arena_util.arenaConcat(a, if sd.isPub : "pub struct " ? "struct ", ss.name)
                 ss.doc = arena_util.arenaDupStr(a, sd.doc)
                 ss.isPub = sd.isPub
                 ss.isStd = isStd
@@ -276,7 +276,7 @@ impl WorkspaceIndex {
                 es.pkg = pkgName
                 es.ownerType = ""
                 es.typeStr = es.name
-                es.sig = arena_util.arenaConcat(a, if ed.isPub : "pub enum " ?: "enum ", es.name)
+                es.sig = arena_util.arenaConcat(a, if ed.isPub : "pub enum " ? "enum ", es.name)
                 es.doc = arena_util.arenaDupStr(a, ed.doc)
                 es.isPub = ed.isPub
                 es.isStd = isStd
@@ -404,8 +404,8 @@ impl WorkspaceIndex {
                 cs.name = arena_util.arenaDupStr(a, st.name)
                 cs.pkg = pkgName
                 cs.ownerType = ""
-                cs.typeStr = if st.ty != null : typeNodeToStr(a, st.ty) ?: "unknown"
-                cs.sig = arena_util.arenaConcat(a, if st.isPub : "pub const " ?: "const ", arena_util.arenaConcat(a, cs.name, arena_util.arenaConcat(a, ": ", cs.typeStr)))
+                cs.typeStr = if st.ty != null : typeNodeToStr(a, st.ty) ? "unknown"
+                cs.sig = arena_util.arenaConcat(a, if st.isPub : "pub const " ? "const ", arena_util.arenaConcat(a, cs.name, arena_util.arenaConcat(a, ": ", cs.typeStr)))
                 cs.doc = arena_util.arenaDupStr(a, st.doc)
                 cs.isPub = st.isPub
                 cs.isMut = st.isMut
@@ -930,7 +930,7 @@ pub impl WorkspaceIndex {
             }
             si = si + 1
         }
-        let impBase: string = if lastSlash >= 0 : arena_util.arenaSlice(scratch, impPath, usize(lastSlash + 1), n) ?: impPath
+        let impBase: string = if lastSlash >= 0 : arena_util.arenaSlice(scratch, impPath, usize(lastSlash + 1), n) ? impPath
         if bytes.strLen(impBase) == 0 {
             return
         }
@@ -949,7 +949,7 @@ pub impl WorkspaceIndex {
         }
 
         cacheKey := if bytes.strLen(fromFilePath) > 0 :
-            arena_util.arenaConcat(scratch, os.cleanPath(os.dirName(fromFilePath)), arena_util.arenaConcat(scratch, "|", impPath)) ?: impPath
+            arena_util.arenaConcat(scratch, os.cleanPath(os.dirName(fromFilePath)), arena_util.arenaConcat(scratch, "|", impPath)) ? impPath
         cached := idx.lookupImportCache(cacheKey)
         if cached != null {
             cRoot := cached

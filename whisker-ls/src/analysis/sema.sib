@@ -271,7 +271,7 @@ impl Analyzer {
     func addDiag(an: *Analyzer, start: usize, end: usize, sev: i32, code: string, msg: string) {
         d := arena_util.arenaAllocRaw(an.arena, sizeof(lexer.DiagItem)) as *lexer.DiagItem
         d.start = start
-        d.end = if end > start : end ?: start + 1
+        d.end = if end > start : end ? start + 1
         d.severity = sev
         d.code = code
         d.message = msg
@@ -719,15 +719,15 @@ impl Analyzer {
                 if ls.isOpt && ls.isNonNull {
                     effTy = unwrapOptionalStr(ls.typeStr)
                 }
-                sig := arena_util.arenaConcat(an.arena, if ls.isMut : "let " ?: "const ", arena_util.arenaConcat(an.arena, ls.name, arena_util.arenaConcat(an.arena, ": ", effTy)))
+                sig := arena_util.arenaConcat(an.arena, if ls.isMut : "let " ? "const ", arena_util.arenaConcat(an.arena, ls.name, arena_util.arenaConcat(an.arena, ": ", effTy)))
                 an.pushOcc(ex.start, ex.end, ls.kind, ls.name, "", effTy, sig, ls.doc, ownStateLabel(ls.ownState), false, ls.isMut, isOptionalTypeStr(effTy), ls.ownState == OWN_BORROWED || ls.ownState == OWN_BORROWED_MUT, ls.ownState == OWN_MOVED, false, an.uri, ls.defStart, ls.defEnd)
                 return effTy
             }
             // Check file-level symbol or imported package
             if an.isImportedPkg(ex.text) {
                 modOpt := an.wsIdx.findModuleByPkg(ex.text)
-                modUri := if modOpt != null : modOpt.uri ?: ""
-                modStd := if modOpt != null : modOpt.isStd ?: false
+                modUri := if modOpt != null : modOpt.uri ? ""
+                modStd := if modOpt != null : modOpt.isStd ? false
                 an.pushOcc(ex.start, ex.end, ws_index.SYM_MODULE, ex.text, "", ex.text, arena_util.arenaConcat(an.arena, "import ", ex.text), "Imported Sibe module", "", false, false, false, false, false, modStd, modUri, 0, 0)
                 return arena_util.arenaConcat(an.arena, "pkg:", ex.text)
             }
@@ -994,7 +994,7 @@ impl Analyzer {
                     an.analyzeExpr(argNode, true)
                     if calleeParams != null {
                         let plist: *arena_util.ArenaList = calleeParams
-                        pIdx := if isMethodCall : i + 1 ?: i
+                        pIdx := if isMethodCall : i + 1 ? i
                         if pIdx < plist.len() && bytes.strLen(argNode.argName) == 0 {
                             wp := plist.get(pIdx) as *ws_index.WsParam
                             if argNode.kind != parser.EXPR_IDENT || argNode.text != wp.name {
@@ -1280,8 +1280,8 @@ impl Analyzer {
         let i: usize = 0
         while i < pre.len() && i < an.locals.len() {
             ls := an.locals.get(i) as *LocalSym
-            lSt := if i < left.len() : i32(left.get(i) as usize) ?: OWN_OWNED
-            rSt := if i < right.len() : i32(right.get(i) as usize) ?: OWN_OWNED
+            lSt := if i < left.len() : i32(left.get(i) as usize) ? OWN_OWNED
+            rSt := if i < right.len() : i32(right.get(i) as usize) ? OWN_OWNED
             if lSt == OWN_MOVED || rSt == OWN_MOVED {
                 ls.ownState = OWN_MOVED
             } else {
@@ -1357,7 +1357,7 @@ impl Analyzer {
         let i: usize = 0
         while i < an.locals.len() {
             ls := an.locals.get(i) as *LocalSym
-            snap.push(usize(if ls.isNonNull : 1 ?: 0) as *u8)
+            snap.push(usize(if ls.isNonNull : 1 ? 0) as *u8)
             i = i + 1
         }
         snap
@@ -1521,7 +1521,7 @@ impl Analyzer {
             if st.name == "_" {
                 return
             }
-            ls := an.defLocal(st.name, if st.isMut : ws_index.SYM_VAR ?: ws_index.SYM_CONST, declTy, st.isMut, st.nameStart, st.nameEnd, st.doc)
+            ls := an.defLocal(st.name, if st.isMut : ws_index.SYM_VAR ? ws_index.SYM_CONST, declTy, st.isMut, st.nameStart, st.nameEnd, st.doc)
             if st.expr != null {
                 alList := arena_util.newArenaList(an.arena, 4)
                 an.collectExprAliases(st.expr, alList)
@@ -1530,7 +1530,7 @@ impl Analyzer {
                     ls.aliasTargets = alList
                 }
             }
-            an.pushOcc(st.nameStart, st.nameEnd, ls.kind, ls.name, "", declTy, arena_util.arenaConcat(an.arena, if st.isMut : "let " ?: "const ", arena_util.arenaConcat(an.arena, ls.name, arena_util.arenaConcat(an.arena, ": ", declTy))), st.doc, ownStateLabel(ls.ownState), true, st.isMut, isOptionalTypeStr(declTy), false, false, false, an.uri, st.nameStart, st.nameEnd)
+            an.pushOcc(st.nameStart, st.nameEnd, ls.kind, ls.name, "", declTy, arena_util.arenaConcat(an.arena, if st.isMut : "let " ? "const ", arena_util.arenaConcat(an.arena, ls.name, arena_util.arenaConcat(an.arena, ": ", declTy))), st.doc, ownStateLabel(ls.ownState), true, st.isMut, isOptionalTypeStr(declTy), false, false, false, an.uri, st.nameStart, st.nameEnd)
             return
         }
         if st.kind == parser.STMT_ASSIGN {
@@ -1698,7 +1698,7 @@ impl Analyzer {
 
     func analyzeFunc(an: *Analyzer, fn: *parser.FuncDecl) {
         if bytes.strLen(fn.name) > 0 {
-            an.pushOcc(fn.nameStart, fn.nameEnd, if fn.isMethod : ws_index.SYM_METHOD ?: ws_index.SYM_FUNC, fn.name, fn.implType, ws_index.typeNodeToStr(an.arena, fn.retTy), arena_util.arenaConcat(an.arena, "func ", fn.name), fn.doc, "", true, false, false, false, false, false, an.uri, fn.nameStart, fn.nameEnd)
+            an.pushOcc(fn.nameStart, fn.nameEnd, if fn.isMethod : ws_index.SYM_METHOD ? ws_index.SYM_FUNC, fn.name, fn.implType, ws_index.typeNodeToStr(an.arena, fn.retTy), arena_util.arenaConcat(an.arena, "func ", fn.name), fn.doc, "", true, false, false, false, false, false, an.uri, fn.nameStart, fn.nameEnd)
         }
         an.nonNullFields = arena_util.newArenaList(an.arena, 16)
         an.enterScope()
@@ -2124,7 +2124,7 @@ pub impl AnalysisResult {
             if pt.kind == lexer.TOK_IMPORT || (pt.kind == lexer.TOK_SLASH && prevPrevTok != null && prevPrevTok.lexeme == "std") {
                 let stdMods: [string; 7] = ["std/bytes", "std/io", "std/json", "std/list", "std/map", "std/mem", "std/os"]
                 for si in (0..7) {
-                    lbl := if pt.kind == lexer.TOK_SLASH : bytes.strSlice(stdMods[si], 4, bytes.strLen(stdMods[si])) ?: stdMods[si]
+                    lbl := if pt.kind == lexer.TOK_SLASH : bytes.strSlice(stdMods[si], 4, bytes.strLen(stdMods[si])) ? stdMods[si]
                     appendCompletionItemBuf(out, &first, lbl, 9, stdMods[si], "Sibe standard library module")
                 }
                 out.push(']')
@@ -2137,10 +2137,10 @@ pub impl AnalysisResult {
         let isDot: bool = false
         if prevTok != null && prevTok.kind == lexer.TOK_DOT {
             isDot = true
-            dotReceiverOff = if prevTok.start > 0 : prevTok.start - 1 ?: 0
+            dotReceiverOff = if prevTok.start > 0 : prevTok.start - 1 ? 0
         } else if prevTok != null && prevTok.kind == lexer.TOK_IDENT && prevPrevTok != null && prevPrevTok.kind == lexer.TOK_DOT {
             isDot = true
-            dotReceiverOff = if prevPrevTok.start > 0 : prevPrevTok.start - 1 ?: 0
+            dotReceiverOff = if prevPrevTok.start > 0 : prevPrevTok.start - 1 ? 0
         }
 
         if isDot {
@@ -2283,7 +2283,7 @@ pub impl AnalysisResult {
                         if o.isOpt { mods = mods | 128 }
 
                         dLine := sPos.line - prevLine
-                        dChar := if dLine == 0 : sPos.character - prevChar ?: sPos.character
+                        dChar := if dLine == 0 : sPos.character - prevChar ? sPos.character
                         tokLen := ePos.character - sPos.character
 
                         if first { first = false } else { out.push(',') }

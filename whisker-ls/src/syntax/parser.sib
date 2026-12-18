@@ -317,7 +317,7 @@ impl Parser {
     func addErrFix(p: *Parser, start: usize, end: usize, code: string, msg: string, fixTitle: string, fixStart: usize, fixEnd: usize, fixText: string) {
         d := arena_util.arenaAllocRaw(p.arena, sizeof(lexer.DiagItem)) as *lexer.DiagItem
         d.start = start
-        d.end = if end > start : end ?: start + 1
+        d.end = if end > start : end ? start + 1
         d.severity = lexer.SEV_ERROR
         d.code = code
         d.message = msg
@@ -335,7 +335,7 @@ impl Parser {
     func addWarn(p: *Parser, start: usize, end: usize, code: string, msg: string) {
         d := arena_util.arenaAllocRaw(p.arena, sizeof(lexer.DiagItem)) as *lexer.DiagItem
         d.start = start
-        d.end = if end > start : end ?: start + 1
+        d.end = if end > start : end ? start + 1
         d.severity = lexer.SEV_WARNING
         d.code = code
         d.message = msg
@@ -413,7 +413,7 @@ impl Parser {
             tn.kind = TY_OPTIONAL
             tn.elem = el
             tn.start = tok.start
-            tn.end = if el != null : el.end ?: tok.end
+            tn.end = if el != null : el.end ? tok.end
             return tn
         }
         if tok.kind == lexer.TOK_ASTERISK {
@@ -424,7 +424,7 @@ impl Parser {
             tn.kind = TY_POINTER
             tn.elem = el
             tn.start = tok.start
-            tn.end = if el != null : el.end ?: tok.end
+            tn.end = if el != null : el.end ? tok.end
             return tn
         }
         if tok.kind == lexer.TOK_LBRACKET {
@@ -663,7 +663,7 @@ impl Parser {
 
     func parseStructDecl(p: *Parser, isPub: bool, doc: string) *StructDecl {
         stTok := p.advance() // 'struct'
-        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: stTok.doc
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ? stTok.doc
         sd := arena_util.arenaAllocRaw(p.arena, sizeof(StructDecl)) as *StructDecl
         sd.fields = arena_util.newArenaList(p.arena, 8)
         sd.isPub = isPub
@@ -723,7 +723,7 @@ impl Parser {
 
     func parseEnumDecl(p: *Parser, isPub: bool, doc: string) *EnumDecl {
         enTok := p.advance() // 'enum'
-        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: enTok.doc
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ? enTok.doc
         ed := arena_util.arenaAllocRaw(p.arena, sizeof(EnumDecl)) as *EnumDecl
         ed.variants = arena_util.newArenaList(p.arena, 8)
         ed.isPub = isPub
@@ -817,7 +817,7 @@ impl Parser {
 
     func parseFuncDecl(p: *Parser, isPub: bool, isMethod: bool, implType: string, doc: string) *FuncDecl {
         fnTok := p.advance() // 'func'
-        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: fnTok.doc
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ? fnTok.doc
         fn := arena_util.arenaAllocRaw(p.arena, sizeof(FuncDecl)) as *FuncDecl
         fn.params = arena_util.newArenaList(p.arena, 4)
         fn.isPub = isPub
@@ -912,7 +912,7 @@ impl Parser {
 
     func parseExternFuncDecl(p: *Parser, isPub: bool, abi: string, doc: string) *FuncDecl {
         fnTok := p.advance() // 'func'
-        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: fnTok.doc
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ? fnTok.doc
         fn := arena_util.arenaAllocRaw(p.arena, sizeof(FuncDecl)) as *FuncDecl
         fn.params = arena_util.newArenaList(p.arena, 4)
         fn.isPub = isPub
@@ -1179,8 +1179,8 @@ impl Parser {
     func parseLetOrConstStmt(p: *Parser, isPub: bool, doc: string) ?*StmtNode {
         kw := p.advance() // 'let' or 'const'
         isMut := kw.kind == lexer.TOK_LET
-        shortOp := if isMut : ":=" ?: ":=="
-        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: kw.doc
+        shortOp := if isMut : ":=" ? ":=="
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ? kw.doc
         if !p.atKind(lexer.TOK_IDENT) {
             p.addErr(p.cur(), "E0017", "expected variable name")
             return null
@@ -1265,7 +1265,7 @@ impl Parser {
         op := p.advance() // := or :==
         isMut := op.kind == lexer.TOK_ASSIGN
         val := p.parseExpr(PREC_LOWEST)
-        endOff := if val != null : val.end ?: op.end
+        endOff := if val != null : val.end ? op.end
         st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
         st.kind = STMT_LET
         st.name = nt.lexeme
@@ -1277,7 +1277,7 @@ impl Parser {
         st.isConst = !isMut
         st.isPub = isPub
         st.isShort = true
-        st.doc = if bytes.strLen(doc) > 0 : doc ?: nt.doc
+        st.doc = if bytes.strLen(doc) > 0 : doc ? nt.doc
         st.expr = val
         p.consumeStmtSemicolon(st)
         st
@@ -1288,7 +1288,7 @@ impl Parser {
         cond := p.parseCondExpr()
 
         let thenStmt: ?*StmtNode = null
-        let endOff: usize = if cond != null : cond.end ?: ifTok.end
+        let endOff: usize = if cond != null : cond.end ? ifTok.end
         if p.atKind(lexer.TOK_COLON) {
             p.advance()
             if p.atKind(lexer.TOK_LBRACE) {
@@ -1385,7 +1385,7 @@ impl Parser {
         st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
         st.kind = STMT_WHILE
         st.start = wTok.start
-        st.end = if body != null : body.end ?: wTok.end
+        st.end = if body != null : body.end ? wTok.end
         st.expr = cond
         st.thenStmt = body
         p.consumeStmtSemicolon(st)
@@ -1429,7 +1429,7 @@ impl Parser {
         st.nameStart = varStart
         st.nameEnd = varEnd
         st.start = fTok.start
-        st.end = if body != null : body.end ?: fTok.end
+        st.end = if body != null : body.end ? fTok.end
         st.expr = iterExpr
         st.thenStmt = body
         p.consumeStmtSemicolon(st)
@@ -1469,7 +1469,7 @@ impl Parser {
             st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
             st.kind = STMT_RETURN
             st.start = rt.start
-            st.end = if val != null : val.end ?: rt.end
+            st.end = if val != null : val.end ? rt.end
             st.expr = val
             p.consumeStmtSemicolon(st)
             return st
@@ -1508,7 +1508,7 @@ impl Parser {
             nt := p.advance()
             p.advance()
             p.addErrFix(nt.start, nt.end, "E0017", "typed declaration requires 'let' or 'const'", "Add 'let' keyword", nt.start, nt.start, "let ")
-            let ty: ?*TypeNode = if p.isTypeStart() : p.parseType() ?: null
+            let ty: ?*TypeNode = if p.isTypeStart() : p.parseType() ? null
             let val: ?*ExprNode = null
             if p.atKind(lexer.TOK_ASSIGN_SINGLE) || p.atKind(lexer.TOK_ASSIGN) || p.atKind(lexer.TOK_CONST_ASSIGN) {
                 p.advance()
@@ -1520,7 +1520,7 @@ impl Parser {
             st.nameStart = nt.start
             st.nameEnd = nt.end
             st.start = nt.start
-            st.end = if val != null : val.end ?: nt.end
+            st.end = if val != null : val.end ? nt.end
             st.isMut = true
             st.ty = ty
             st.expr = val
@@ -1541,7 +1541,7 @@ impl Parser {
             st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
             st.kind = STMT_ASSIGN
             st.start = lhs.start
-            st.end = if rhs != null : rhs.end ?: lhs.end
+            st.end = if rhs != null : rhs.end ? lhs.end
             st.target = lhs
             st.expr = rhs
             p.consumeStmtSemicolon(st)
@@ -1555,7 +1555,7 @@ impl Parser {
             st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
             st.kind = STMT_ASSIGN
             st.start = lhs.start
-            st.end = if rhs != null : rhs.end ?: lhs.end
+            st.end = if rhs != null : rhs.end ? lhs.end
             st.target = lhs
             st.expr = rhs
             p.consumeStmtSemicolon(st)
@@ -1665,8 +1665,7 @@ impl Parser {
         e
     }
 
-    func parseIfExpr(p: *Parser) *ExprNode {
-        ifTok := p.advance()
+    func parseInlineIfAfterIf(p: *Parser, startOff: usize) *ExprNode {
         cond := p.parseCondExpr()
         if p.atKind(lexer.TOK_COLON) {
             p.advance()
@@ -1675,30 +1674,41 @@ impl Parser {
         }
         thenExpr := p.parseExpr(PREC_LOWEST)
         let elseExpr: ?*ExprNode = null
-        let endOff: usize = if thenExpr != null : thenExpr.end ?: ifTok.end
-        if p.atKind(lexer.TOK_ELVIS) || p.atKind(lexer.TOK_QUESTION) || p.atKind(lexer.TOK_ELSE) {
-            let wasElvis: bool = p.atKind(lexer.TOK_ELVIS)
+        let endOff: usize = if thenExpr != null : thenExpr.end ? startOff
+        if p.atKind(lexer.TOK_ELVIS) {
+            et := p.advance()
+            elseExpr = p.parseInlineIfAfterIf(et.start)
+            if elseExpr != null {
+                endOff = elseExpr.end
+            }
+        } else if p.atKind(lexer.TOK_QUESTION) {
             p.advance()
             elseExpr = p.parseExpr(PREC_LOWEST)
             if elseExpr != null {
                 endOff = elseExpr.end
             }
-            if wasElvis && p.atKind(lexer.TOK_QUESTION) {
-                p.advance()
-                fbExpr := p.parseExpr(PREC_LOWEST)
-                if fbExpr != null {
-                    endOff = fbExpr.end
-                }
+        } else if p.atKind(lexer.TOK_ELSE) {
+            p.advance()
+            elseExpr = p.parseExpr(PREC_LOWEST)
+            if elseExpr != null {
+                endOff = elseExpr.end
             }
+        } else {
+            p.addErr(p.cur(), "E0022", "expected '?:' or '?' in inline if expression")
         }
         e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
         e.kind = EXPR_IF
-        e.start = ifTok.start
+        e.start = startOff
         e.end = endOff
         e.cond = cond
         e.left = thenExpr
         e.right = elseExpr
         e
+    }
+
+    func parseIfExpr(p: *Parser) *ExprNode {
+        ifTok := p.advance()
+        p.parseInlineIfAfterIf(ifTok.start)
     }
 
     func parseMatchExpr(p: *Parser) *ExprNode {
@@ -1854,7 +1864,7 @@ impl Parser {
                 p.advance()
                 p.advance() // '('
                 ty := p.parseType()
-                endOff := if p.atKind(lexer.TOK_RPAREN) : p.advance().end ?: p.cur().end
+                endOff := if p.atKind(lexer.TOK_RPAREN) : p.advance().end ? p.cur().end
                 e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
                 e.kind = EXPR_SIZEOF
                 e.start = tok.start
@@ -1905,7 +1915,7 @@ impl Parser {
             e.kind = EXPR_PREFIX
             e.op = tok.lexeme
             e.start = tok.start
-            e.end = if right != null : right.end ?: tok.end
+            e.end = if right != null : right.end ? tok.end
             e.right = right
             return e
         }
@@ -1954,7 +1964,7 @@ impl Parser {
                 }
             }
             p.allowStructLit = prevAllow
-            endOff := if p.atKind(lexer.TOK_RBRACKET) : p.advance().end ?: p.cur().end
+            endOff := if p.atKind(lexer.TOK_RBRACKET) : p.advance().end ? p.cur().end
             e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
             e.kind = EXPR_ARRAY
             e.start = tok.start
@@ -2021,7 +2031,7 @@ impl Parser {
             e.kind = EXPR_FUNC
             e.fnDecl = fn
             e.start = tok.start
-            e.end = if fn.body != null : fn.body.end ?: p.cur().end
+            e.end = if fn.body != null : fn.body.end ? p.cur().end
             return e
         }
         if tok.kind == lexer.TOK_PANIC {
@@ -2130,7 +2140,7 @@ impl Parser {
             if curTok.kind == lexer.TOK_LBRACKET {
                 p.advance()
                 idxExpr := p.parseExpr(PREC_LOWEST)
-                endOff := if p.atKind(lexer.TOK_RBRACKET) : p.advance().end ?: p.cur().end
+                endOff := if p.atKind(lexer.TOK_RBRACKET) : p.advance().end ? p.cur().end
                 e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
                 e.kind = EXPR_INDEX
                 e.left = curLeft
@@ -2148,7 +2158,7 @@ impl Parser {
                 e.left = curLeft
                 e.ty = ty
                 e.start = curLeft.start
-                e.end = if ty != null : ty.end ?: curTok.end
+                e.end = if ty != null : ty.end ? curTok.end
                 left = e
                 continue
             }
@@ -2160,7 +2170,7 @@ impl Parser {
                 e.left = curLeft
                 e.right = right
                 e.start = curLeft.start
-                e.end = if right != null : right.end ?: curTok.end
+                e.end = if right != null : right.end ? curTok.end
                 left = e
                 continue
             }
@@ -2173,7 +2183,7 @@ impl Parser {
             e.left = curLeft
             e.right = right
             e.start = curLeft.start
-            e.end = if right != null : right.end ?: opTok.end
+            e.end = if right != null : right.end ? opTok.end
             left = e
         }
         p.depth = p.depth - 1
@@ -2204,7 +2214,7 @@ impl Parser {
         }
         if k == lexer.TOK_AT {
             atTok := p.advance()
-            let attrDoc: string = if bytes.strLen(doc) > 0 : doc ?: atTok.doc
+            let attrDoc: string = if bytes.strLen(doc) > 0 : doc ? atTok.doc
             let attrEnd: usize = atTok.end
             if p.atKind(lexer.TOK_IDENT) && p.cur().lexeme == "test" {
                 idTok := p.advance()
@@ -2243,7 +2253,7 @@ impl Parser {
             nt := p.advance()
             p.advance()
             p.addErrFix(nt.start, nt.end, "E0017", "typed declaration requires 'let' or 'const'", "Add 'let' keyword", nt.start, nt.start, "let ")
-            let ty: ?*TypeNode = if p.isTypeStart() : p.parseType() ?: null
+            let ty: ?*TypeNode = if p.isTypeStart() : p.parseType() ? null
             let val: ?*ExprNode = null
             if p.atKind(lexer.TOK_ASSIGN_SINGLE) || p.atKind(lexer.TOK_ASSIGN) || p.atKind(lexer.TOK_CONST_ASSIGN) {
                 p.advance()
@@ -2255,7 +2265,7 @@ impl Parser {
             st.nameStart = nt.start
             st.nameEnd = nt.end
             st.start = nt.start
-            st.end = if val != null : val.end ?: nt.end
+            st.end = if val != null : val.end ? nt.end
             st.isMut = true
             st.isPub = isPub
             st.ty = ty

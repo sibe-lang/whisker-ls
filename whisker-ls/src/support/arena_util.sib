@@ -36,8 +36,8 @@ pub {
     }
 
     func arenaSlicePtr(a: *mem.Arena, srcPtr: *u8, slen: usize, start: usize, end: usize) string {
-        s0 := if start > slen : slen ?: start
-        e0 := if end > slen : slen ?: end
+        s0 := if start > slen : slen ? start
+        e0 := if end > slen : slen ? end
         if e0 <= s0 {
             return ""
         }
@@ -72,7 +72,7 @@ pub {
     }
 
     func newArenaList(a: *mem.Arena, initCap: usize) *ArenaList {
-        c := if initCap < 8 : usize(8) ?: initCap
+        c := if initCap < 8 : usize(8) ? initCap
         if c > MAX_ARENA_ELEMS : panic("ArenaList: capacity overflow")
         raw := arenaAllocRaw(a, c * 8)
         hdr := arenaAllocRaw(a, sizeof(ArenaList)) as *ArenaList
@@ -84,7 +84,7 @@ pub {
     }
 
     func newArenaBuf(a: *mem.Arena, initCap: usize) *ArenaBuf {
-        c := if initCap < 32 : usize(32) ?: initCap
+        c := if initCap < 32 : usize(32) ? initCap
         raw := arenaAllocRaw(a, c)
         hdr := arenaAllocRaw(a, sizeof(ArenaBuf)) as *ArenaBuf
         hdr.arena = a
@@ -122,7 +122,7 @@ pub impl ArenaList {
 
     func push(l: *ArenaList, item: *u8) {
         if l.len >= l.cap {
-            newCap := if l.cap == 0 : usize(8) ?: (if l.cap > MAX_ARENA_ELEMS / 2 : MAX_ARENA_ELEMS ?: l.cap * 2)
+            newCap := if l.cap == 0 : usize(8) ? (if l.cap > MAX_ARENA_ELEMS / 2 : MAX_ARENA_ELEMS ? l.cap * 2)
             newRaw := arenaAllocRaw(l.arena, newCap * 8)
             if l.len > 0 {
                 __memcpy(newRaw, l.items as *u8, l.len * 8)
@@ -162,7 +162,7 @@ pub impl ArenaBuf {
         if needed <= b.cap {
             return
         }
-        let nc: usize = if b.cap == 0 : usize(32) ?: b.cap
+        let nc: usize = if b.cap == 0 : usize(32) ? b.cap
         while nc < needed {
             if nc > MAX_ARENA_BYTES / 2 {
                 nc = needed
@@ -205,8 +205,8 @@ pub impl ArenaBuf {
     }
 
     func appendSlicePtr(b: *ArenaBuf, srcPtr: *u8, slen: usize, start: usize, end: usize) {
-        s0 := if start > slen : slen ?: start
-        e0 := if end > slen : slen ?: end
+        s0 := if start > slen : slen ? start
+        e0 := if end > slen : slen ? end
         if e0 <= s0 {
             return
         }
@@ -285,8 +285,8 @@ pub impl ArenaBuf {
                 b.appendStr("\\u00")
                 hi := (ch >> 4) & u8(15)
                 lo := ch & u8(15)
-                b.push(if hi < u8(10) : ('0' + hi) ?: ('a' + (hi - u8(10))))
-                b.push(if lo < u8(10) : ('0' + lo) ?: ('a' + (lo - u8(10))))
+                b.push(if hi < u8(10) : ('0' + hi) ? ('a' + (hi - u8(10))))
+                b.push(if lo < u8(10) : ('0' + lo) ? ('a' + (lo - u8(10))))
             } else {
                 b.push(ch)
             }
