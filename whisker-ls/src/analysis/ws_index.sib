@@ -1,0 +1,1036 @@
+import {
+    std/bytes
+    std/io
+    std/mem
+    std/os
+    support/arena_util
+    syntax/lexer
+    syntax/parser
+    support/vfs
+}
+
+pub {
+    const SYM_FUNC: i32 = 1
+    const SYM_METHOD: i32 = 2
+    const SYM_STRUCT: i32 = 3
+    const SYM_ENUM: i32 = 4
+    const SYM_VARIANT: i32 = 5
+    const SYM_FIELD: i32 = 6
+    const SYM_CONST: i32 = 7
+    const SYM_PARAM: i32 = 8
+    const SYM_VAR: i32 = 9
+    const SYM_MODULE: i32 = 10
+
+    struct WsSymbol {
+        pub kind: i32,
+        pub name: string,
+        pub pkg: string,
+        pub ownerType: string,
+        pub typeStr: string,
+        pub sig: string,
+        pub doc: string,
+        pub isPub: bool,
+        pub isMut: bool,
+        pub isStd: bool,
+        pub uri: string,
+        pub start: usize,
+        pub end: usize,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub params: ?*arena_util.ArenaList
+    }
+
+    struct WsParam {
+        pub name: string,
+        pub typeStr: string
+    }
+
+    struct ModuleEntry {
+        pub uri: string,
+        pub path: string,
+        pub pkgName: string,
+        pub isStd: bool,
+        pub contentHash: u64,
+        pub modTime: i64,
+        pub hasModArena: bool,
+        pub modArena: mem.Arena,
+        pub symbols: *arena_util.ArenaList
+    }
+
+    struct ImportCacheEntry {
+        pub key: string,
+        pub chosenPath: string
+    }
+
+    struct WorkspaceIndex {
+        pub arena: *mem.Arena,
+        pub modules: *arena_util.ArenaList,
+        pub importCache: *arena_util.ArenaList,
+        pub workspaceRoot: string
+    }
+
+    func typeNodeToStr(a: *mem.Arena, tn: ?*parser.TypeNode) string {
+        if tn == null {
+            return "void"
+        }
+        let t: *parser.TypeNode = tn
+        if t.kind == parser.TY_OPTIONAL {
+            return arena_util.arenaConcat(a, "?", typeNodeToStr(a, t.elem))
+        }
+        if t.kind == parser.TY_POINTER {
+            return arena_util.arenaConcat(a, "*", typeNodeToStr(a, t.elem))
+        }
+        if t.kind == parser.TY_ARRAY {
+            buf := arena_util.newArenaBuf(a, 32)
+            buf.push('[')
+            buf.appendStr(typeNodeToStr(a, t.elem))
+            buf.appendStr("; ")
+            if t.arrSize >= 0 {
+                buf.appendU64(u64(t.arrSize))
+            } else {
+                buf.push('0')
+            }
+            buf.push(']')
+            return buf.toString()
+        }
+        if t.kind == parser.TY_FUNC {
+            buf := arena_util.newArenaBuf(a, 48)
+            buf.appendStr("func(")
+            if t.args != null {
+                ps := t.args as *arena_util.ArenaList
+                let i: usize = 0
+                while i < ps.len() {
+                    if i > 0 { buf.appendStr(", ") }
+                    buf.appendStr(typeNodeToStr(a, ps.get(i) as *parser.TypeNode))
+                    i = i + 1
+                }
+            }
+            buf.push(')')
+            if t.elem != null {
+                rt := typeNodeToStr(a, t.elem)
+                if rt != "void" {
+                    buf.push(' ')
+                    buf.appendStr(rt)
+                }
+            }
+            return buf.toString()
+        }
+        if bytes.strLen(t.pkg) > 0 {
+            return arena_util.arenaConcat(a, t.pkg, arena_util.arenaConcat(a, ".", t.name))
+        }
+        if bytes.strLen(t.name) == 0 {
+            return "unknown"
+        }
+        arena_util.arenaDupStr(a, t.name)
+    }
+
+    func pkgNameFromPath(a: *mem.Arena, path: string) string {
+        base := os.baseName(path)
+        ext := os.extName(base)
+        if bytes.strLen(ext) > 0 {
+            return arena_util.arenaSlice(a, base, 0, bytes.strLen(base) - bytes.strLen(ext))
+        }
+        arena_util.arenaDupStr(a, base)
+    }
+
+    func newWorkspaceIndex(wsArena: *mem.Arena) *WorkspaceIndex {
+        idx := arena_util.arenaAllocRaw(wsArena, sizeof(WorkspaceIndex)) as *WorkspaceIndex
+        idx.arena = wsArena
+        idx.modules = arena_util.newArenaList(wsArena, 32)
+        idx.importCache = arena_util.newArenaList(wsArena, 64)
+        idx.workspaceRoot = ""
+        idx
+    }
+}
+
+func addStdSym(a: *mem.Arena, syms: *arena_util.ArenaList, kind: i32, pkg: string, owner: string, name: string, typeStr: string, sig: string, doc: string) {
+    s := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+    s.kind = kind
+    s.name = name
+    s.pkg = pkg
+    s.ownerType = owner
+    s.typeStr = typeStr
+    s.sig = sig
+    s.doc = doc
+    s.isPub = true
+    s.isMut = false
+    s.isStd = true
+    s.uri = arena_util.arenaConcat(a, "std://", pkg)
+    s.params = null
+    syms.push(s as *u8)
+}
+
+func seedStdModule(idx: *WorkspaceIndex, importPath: string, pkg: string) *ModuleEntry {
+    a := idx.arena
+    m := arena_util.arenaAllocRaw(a, sizeof(ModuleEntry)) as *ModuleEntry
+    m.uri = arena_util.arenaConcat(a, "std://", importPath)
+    m.path = importPath
+    m.pkgName = pkg
+    m.isStd = true
+    m.hasModArena = false
+    m.symbols = arena_util.newArenaList(a, 32)
+    idx.modules.push(m as *u8)
+    m
+}
+
+func buildFuncSig(a: *mem.Arena, fn: *parser.FuncDecl) string {
+    buf := arena_util.newArenaBuf(a, 64)
+    if fn.isPub { buf.appendStr("pub ") }
+    buf.appendStr("func ")
+    buf.appendStr(fn.name)
+    buf.push('(')
+    pn := fn.params.len()
+    let i: usize = 0
+    while i < pn {
+        if i > 0 { buf.appendStr(", ") }
+        pd := fn.params.get(i) as *parser.ParamDecl
+        buf.appendStr(pd.name)
+        buf.appendStr(": ")
+        buf.appendStr(typeNodeToStr(a, pd.ty))
+        i = i + 1
+    }
+    buf.push(')')
+    if fn.retTy != null {
+        buf.push(' ')
+        buf.appendStr(typeNodeToStr(a, fn.retTy))
+    }
+    buf.toString()
+}
+
+impl WorkspaceIndex {
+    pub func findModuleByUri(idx: *WorkspaceIndex, uri: string) ?*ModuleEntry {
+        n := idx.modules.len()
+        let i: usize = 0
+        while i < n {
+            m := idx.modules.get(i) as *ModuleEntry
+            if m.uri == uri {
+                return m
+            }
+            i = i + 1
+        }
+        null
+    }
+
+    func extractProgramSymbolsInto(idx: *WorkspaceIndex, a: *mem.Arena, uri: string, pkgName: string, prog: *parser.Program, isStd: bool) *arena_util.ArenaList {
+        syms := arena_util.newArenaList(a, 32)
+
+        // Structs & fields
+        sn := prog.structs.len()
+        let si: usize = 0
+        while si < sn {
+            sd := prog.structs.get(si) as *parser.StructDecl
+            if bytes.strLen(sd.name) > 0 {
+                ss := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+                ss.kind = SYM_STRUCT
+                ss.name = arena_util.arenaDupStr(a, sd.name)
+                ss.pkg = pkgName
+                ss.ownerType = ""
+                ss.typeStr = ss.name
+                ss.sig = arena_util.arenaConcat(a, if sd.isPub : "pub struct " ?: "struct ", ss.name)
+                ss.doc = arena_util.arenaDupStr(a, sd.doc)
+                ss.isPub = sd.isPub
+                ss.isStd = isStd
+                ss.uri = uri
+                ss.start = sd.start
+                ss.end = sd.end
+                ss.nameStart = sd.nameStart
+                ss.nameEnd = sd.nameEnd
+                syms.push(ss as *u8)
+
+                fn := sd.fields.len()
+                let fi: usize = 0
+                while fi < fn {
+                    fd := sd.fields.get(fi) as *parser.FieldDecl
+                    fs := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+                    fs.kind = SYM_FIELD
+                    fs.name = arena_util.arenaDupStr(a, fd.name)
+                    fs.pkg = pkgName
+                    fs.ownerType = ss.name
+                    fs.typeStr = typeNodeToStr(a, fd.ty)
+                    fs.sig = arena_util.arenaConcat(a, fs.name, arena_util.arenaConcat(a, ": ", fs.typeStr))
+                    fs.doc = arena_util.arenaDupStr(a, fd.doc)
+                    fs.isPub = fd.isPub
+                    fs.isMut = !fd.isConst
+                    fs.isStd = isStd
+                    fs.uri = uri
+                    fs.start = fd.nameStart
+                    fs.end = fd.nameEnd
+                    fs.nameStart = fd.nameStart
+                    fs.nameEnd = fd.nameEnd
+                    syms.push(fs as *u8)
+                    fi = fi + 1
+                }
+            }
+            si = si + 1
+        }
+
+        // Enums & variants
+        en := prog.enums.len()
+        let ei: usize = 0
+        while ei < en {
+            ed := prog.enums.get(ei) as *parser.EnumDecl
+            if bytes.strLen(ed.name) > 0 {
+                es := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+                es.kind = SYM_ENUM
+                es.name = arena_util.arenaDupStr(a, ed.name)
+                es.pkg = pkgName
+                es.ownerType = ""
+                es.typeStr = es.name
+                es.sig = arena_util.arenaConcat(a, if ed.isPub : "pub enum " ?: "enum ", es.name)
+                es.doc = arena_util.arenaDupStr(a, ed.doc)
+                es.isPub = ed.isPub
+                es.isStd = isStd
+                es.uri = uri
+                es.start = ed.start
+                es.end = ed.end
+                es.nameStart = ed.nameStart
+                es.nameEnd = ed.nameEnd
+                syms.push(es as *u8)
+
+                vn := ed.variants.len()
+                let vi: usize = 0
+                while vi < vn {
+                    ev := ed.variants.get(vi) as *parser.EnumVariant
+                    vs := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+                    vs.kind = SYM_VARIANT
+                    vs.name = arena_util.arenaDupStr(a, ev.name)
+                    vs.pkg = pkgName
+                    vs.ownerType = es.name
+                    vs.typeStr = es.name
+                    vs.sig = arena_util.arenaConcat(a, es.name, arena_util.arenaConcat(a, ".", vs.name))
+                    vs.doc = ""
+                    vs.isPub = ed.isPub
+                    vs.isStd = isStd
+                    vs.uri = uri
+                    vs.start = ev.nameStart
+                    vs.end = ev.nameEnd
+                    vs.nameStart = ev.nameStart
+                    vs.nameEnd = ev.nameEnd
+                    syms.push(vs as *u8)
+                    vi = vi + 1
+                }
+            }
+            ei = ei + 1
+        }
+
+        // Top-level functions
+        fnCount := prog.funcs.len()
+        let fni: usize = 0
+        while fni < fnCount {
+            fd := prog.funcs.get(fni) as *parser.FuncDecl
+            if bytes.strLen(fd.name) > 0 {
+                fs := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+                fs.kind = SYM_FUNC
+                fs.name = arena_util.arenaDupStr(a, fd.name)
+                fs.pkg = pkgName
+                fs.ownerType = ""
+                fs.typeStr = typeNodeToStr(a, fd.retTy)
+                fs.sig = buildFuncSig(a, fd)
+                fs.doc = arena_util.arenaDupStr(a, fd.doc)
+                fs.isPub = fd.isPub
+                fs.isStd = isStd
+                fs.uri = uri
+                fs.start = fd.start
+                fs.end = fd.end
+                fs.nameStart = fd.nameStart
+                fs.nameEnd = fd.nameEnd
+                plist := arena_util.newArenaList(a, fd.params.len() + 1)
+                let pi: usize = 0
+                while pi < fd.params.len() {
+                    pd := fd.params.get(pi) as *parser.ParamDecl
+                    wp := arena_util.arenaAllocRaw(a, sizeof(WsParam)) as *WsParam
+                    wp.name = arena_util.arenaDupStr(a, pd.name)
+                    wp.typeStr = typeNodeToStr(a, pd.ty)
+                    plist.push(wp as *u8)
+                    pi = pi + 1
+                }
+                fs.params = plist
+                syms.push(fs as *u8)
+            }
+            fni = fni + 1
+        }
+
+        // Impl methods
+        imCount := prog.impls.len()
+        let ii: usize = 0
+        while ii < imCount {
+            im := prog.impls.get(ii) as *parser.ImplDecl
+            mc := im.methods.len()
+            let mi: usize = 0
+            while mi < mc {
+                md := im.methods.get(mi) as *parser.FuncDecl
+                if bytes.strLen(md.name) > 0 {
+                    ms := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+                    ms.kind = SYM_METHOD
+                    ms.name = arena_util.arenaDupStr(a, md.name)
+                    ms.pkg = pkgName
+                    ms.ownerType = arena_util.arenaDupStr(a, im.typeName)
+                    ms.typeStr = typeNodeToStr(a, md.retTy)
+                    ms.sig = buildFuncSig(a, md)
+                    ms.doc = arena_util.arenaDupStr(a, md.doc)
+                    ms.isPub = md.isPub
+                    ms.isStd = isStd
+                    ms.uri = uri
+                    ms.start = md.start
+                    ms.end = md.end
+                    ms.nameStart = md.nameStart
+                    ms.nameEnd = md.nameEnd
+                    plist := arena_util.newArenaList(a, md.params.len() + 1)
+                    let pi: usize = 0
+                    while pi < md.params.len() {
+                        pd := md.params.get(pi) as *parser.ParamDecl
+                        wp := arena_util.arenaAllocRaw(a, sizeof(WsParam)) as *WsParam
+                        wp.name = arena_util.arenaDupStr(a, pd.name)
+                        wp.typeStr = typeNodeToStr(a, pd.ty)
+                        plist.push(wp as *u8)
+                        pi = pi + 1
+                    }
+                    ms.params = plist
+                    syms.push(ms as *u8)
+                }
+                mi = mi + 1
+            }
+            ii = ii + 1
+        }
+
+        // Top-level consts/lets
+        sc := prog.stmts.len()
+        let sti: usize = 0
+        while sti < sc {
+            st := prog.stmts.get(sti) as *parser.StmtNode
+            if st.kind == parser.STMT_LET && bytes.strLen(st.name) > 0 {
+                cs := arena_util.arenaAllocRaw(a, sizeof(WsSymbol)) as *WsSymbol
+                cs.kind = SYM_CONST
+                cs.name = arena_util.arenaDupStr(a, st.name)
+                cs.pkg = pkgName
+                cs.ownerType = ""
+                cs.typeStr = if st.ty != null : typeNodeToStr(a, st.ty) ?: "unknown"
+                cs.sig = arena_util.arenaConcat(a, if st.isPub : "pub const " ?: "const ", arena_util.arenaConcat(a, cs.name, arena_util.arenaConcat(a, ": ", cs.typeStr)))
+                cs.doc = arena_util.arenaDupStr(a, st.doc)
+                cs.isPub = st.isPub
+                cs.isMut = st.isMut
+                cs.isStd = isStd
+                cs.uri = uri
+                cs.start = st.start
+                cs.end = st.end
+                cs.nameStart = st.nameStart
+                cs.nameEnd = st.nameEnd
+                syms.push(cs as *u8)
+            }
+            sti = sti + 1
+        }
+
+        syms
+    }
+}
+
+pub impl WorkspaceIndex {
+    func seedBuiltins(idx: *WorkspaceIndex, scratch: *mem.Arena) {
+        a := idx.arena
+
+        // Check SIBE_STD env var first so we get real file paths & docs when available
+        stdDirOpt := os.getenv("SIBE_STD")
+        let stdRoot: string = ""
+        if stdDirOpt != null {
+            let cand: string = stdDirOpt
+            if os.isDir(cand) {
+                stdRoot = os.cleanPath(cand)
+            }
+        }
+
+        if bytes.strLen(stdRoot) > 0 {
+            let pkgs: [string; 7] = ["bytes", "io", "json", "list", "map", "mem", "os"]
+            for i in (0..7) {
+                p := pkgs[i]
+                fpath := os.joinPath(os.joinPath(stdRoot, p), arena_util.arenaConcat(scratch, p, ".sib"))
+                if !os.isDir(fpath) {
+                    res := __sys_open(fpath, 0, 0)
+                    if res >= 0 {
+                        __sys_close(res)
+                        idx.indexDiskFile(scratch, fpath, true)
+                    }
+                }
+            }
+            if idx.modules.len() > 0 {
+                return
+            }
+        }
+
+        // Embedded fallback summaries for std/*
+        mb := seedStdModule(idx, "std/bytes", "bytes")
+        addStdSym(a, mb.symbols, SYM_STRUCT, "bytes", "", "Bytes", "Bytes", "pub struct Bytes", "Growable byte buffer")
+        addStdSym(a, mb.symbols, SYM_STRUCT, "bytes", "", "LspPos", "LspPos", "pub struct LspPos { pub line: usize, pub character: usize }", "LSP 0-based UTF-16 position")
+        addStdSym(a, mb.symbols, SYM_FIELD, "bytes", "LspPos", "line", "usize", "pub line: usize", "0-based line")
+        addStdSym(a, mb.symbols, SYM_FIELD, "bytes", "LspPos", "character", "usize", "pub character: usize", "0-based UTF-16 code units")
+        addStdSym(a, mb.symbols, SYM_STRUCT, "bytes", "", "Utf8Step", "Utf8Step", "pub struct Utf8Step { pub codepoint: u32, pub byteLen: usize, pub valid: bool }", "Decoded UTF-8 codepoint step")
+        addStdSym(a, mb.symbols, SYM_FIELD, "bytes", "Utf8Step", "codepoint", "u32", "pub codepoint: u32", "Decoded Unicode scalar value")
+        addStdSym(a, mb.symbols, SYM_FIELD, "bytes", "Utf8Step", "byteLen", "usize", "pub byteLen: usize", "UTF-8 byte width")
+        addStdSym(a, mb.symbols, SYM_FIELD, "bytes", "Utf8Step", "valid", "bool", "pub valid: bool", "True when UTF-8 sequence is valid")
+        addStdSym(a, mb.symbols, SYM_STRUCT, "bytes", "", "Utf8Iter", "Utf8Iter", "pub struct Utf8Iter", "Safe UTF-8 codepoint iterator")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "utf8Iter", "Utf8Iter", "pub func utf8Iter(s: string) Utf8Iter", "Create UTF-8 iterator")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "utf8DecodeAt", "Utf8Step", "pub func utf8DecodeAt(s: string, offset: usize) Utf8Step", "Decode UTF-8 codepoint at byte offset")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "utf8Count", "usize", "pub func utf8Count(s: string) usize", "Count UTF-8 codepoints")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "appendUtf8Codepoint", "void", "pub func appendUtf8Codepoint(buf: *Bytes, cp: u32)", "Encode codepoint as UTF-8")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Utf8Iter", "hasNext", "bool", "pub func hasNext(it: *Utf8Iter) bool", "Check if more bytes remain")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Utf8Iter", "offset", "usize", "pub func offset(it: *Utf8Iter) usize", "Current byte offset")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Utf8Iter", "next", "?Utf8Step", "pub func next(it: *Utf8Iter) ?Utf8Step", "Advance to next UTF-8 step")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Utf8Iter", "nextCodepoint", "?u32", "pub func nextCodepoint(it: *Utf8Iter) ?u32", "Advance and return next Unicode scalar")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "newBytes", "Bytes", "pub func newBytes() Bytes", "Create a new byte buffer")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "withCap", "Bytes", "pub func withCap(cap: usize) Bytes", "Create buffer with capacity")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "fromString", "Bytes", "pub func fromString(s: string) Bytes", "Create buffer from string")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strLen", "usize", "pub func strLen(s: string) usize", "Byte length of string")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strSlice", "string", "pub func strSlice(s: string, start: usize, end: usize) string", "Slice string by byte range")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strByteAt", "u8", "pub func strByteAt(s: string, idx: usize) u8", "Bounds-checked byte at index")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strByteAtSafe", "?u8", "pub func strByteAtSafe(s: string, idx: usize) ?u8", "Safe optional byte at index")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strContains", "bool", "pub func strContains(haystack: string, needle: string) bool", "Substring check")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strStartsWith", "bool", "pub func strStartsWith(s: string, prefix: string) bool", "Prefix check")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strEndsWith", "bool", "pub func strEndsWith(s: string, suffix: string) bool", "Suffix check")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strTrimLeft", "string", "pub func strTrimLeft(s: string) string", "Trim leading ASCII whitespace")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strTrimRight", "string", "pub func strTrimRight(s: string) string", "Trim trailing ASCII whitespace")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strTrim", "string", "pub func strTrim(s: string) string", "Trim leading and trailing ASCII whitespace")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strToLower", "string", "pub func strToLower(s: string) string", "Lowercase ASCII string")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strToUpper", "string", "pub func strToUpper(s: string) string", "Uppercase ASCII string")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strReplace", "string", "pub func strReplace(s: string, oldSub: string, newSub: string) string", "Replace all occurrences")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "strSplit", "list.StrList", "pub func strSplit(s: string, sep: string) list.StrList", "Split string by separator")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "parseBool", "?bool", "pub func parseBool(s: string) ?bool", "Parse boolean value")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "parseF64", "?f64", "pub func parseF64(s: string) ?f64", "Parse decimal/scientific float")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "parseI64", "?i64", "pub func parseI64(s: string) ?i64", "Parse decimal i64")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "parseU64", "?u64", "pub func parseU64(s: string) ?u64", "Parse decimal u64")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "offsetToLspPos", "LspPos", "pub func offsetToLspPos(text: string, byteOffset: usize) LspPos", "Convert UTF-8 byte offset to LSP Position")
+        addStdSym(a, mb.symbols, SYM_FUNC, "bytes", "", "lspPosToOffset", "usize", "pub func lspPosToOffset(text: string, targetLine: usize, targetChar: usize) usize", "Convert LSP Position to UTF-8 byte offset")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Bytes", "appendStr", "void", "pub func appendStr(b: *Bytes, s: string)", "Append string")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Bytes", "appendI64", "void", "pub func appendI64(b: *Bytes, v: i64)", "Append signed integer")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Bytes", "appendU64", "void", "pub func appendU64(b: *Bytes, v: u64)", "Append unsigned integer")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Bytes", "push", "void", "pub func push(b: *Bytes, ch: u8)", "Push byte")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Bytes", "toString", "string", "pub func toString(b: *Bytes) string", "Convert buffer to string")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Bytes", "len", "usize", "pub func len(b: *Bytes) usize", "Current length")
+        addStdSym(a, mb.symbols, SYM_METHOD, "bytes", "Bytes", "clear", "void", "pub func clear(b: *Bytes)", "Clear buffer")
+
+        mi := seedStdModule(idx, "std/io", "io")
+        addStdSym(a, mi.symbols, SYM_STRUCT, "io", "", "IoResult", "IoResult", "pub struct IoResult", "I/O result")
+        addStdSym(a, mi.symbols, SYM_FIELD, "io", "IoResult", "ok", "bool", "pub ok: bool", "Success flag")
+        addStdSym(a, mi.symbols, SYM_FIELD, "io", "IoResult", "errCode", "i32", "pub errCode: i32", "OS error code")
+        addStdSym(a, mi.symbols, SYM_FIELD, "io", "IoResult", "text", "string", "pub text: string", "Read payload")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "readFile", "IoResult", "pub func readFile(path: string) IoResult", "Read file contents")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "readLines", "list.StrList", "pub func readLines(path: string) list.StrList", "Read normalized lines from file")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "readLine", "IoResult", "pub func readLine(fd: isize) IoResult", "Read line from file descriptor")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "readStdinLine", "IoResult", "pub func readStdinLine() IoResult", "Read line from stdin")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "copyFile", "bool", "pub func copyFile(src: string, dst: string) bool", "Copy file contents")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "writeFile", "bool", "pub func writeFile(path: string, content: string) bool", "Write file contents")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "fileExists", "bool", "pub func fileExists(path: string) bool", "Check if file exists")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "readStdin", "IoResult", "pub func readStdin(maxBytes: usize) IoResult", "Read up to maxBytes from stdin")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "writeStdout", "bool", "pub func writeStdout(s: string) bool", "Write string to stdout")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "writeStderr", "bool", "pub func writeStderr(s: string) bool", "Write string to stderr")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "readLspFrame", "IoResult", "pub func readLspFrame(maxFrameBytes: usize) IoResult", "Read Content-Length LSP JSON-RPC frame")
+        addStdSym(a, mi.symbols, SYM_FUNC, "io", "", "writeLspFrame", "bool", "pub func writeLspFrame(body: string) bool", "Write Content-Length LSP JSON-RPC frame")
+
+        mo := seedStdModule(idx, "std/os", "os")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "args", "list.StrList", "pub func args() list.StrList", "Command-line arguments")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "getenv", "?string", "pub func getenv(name: string) ?string", "Get environment variable")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "setenv", "bool", "pub func setenv(name: string, val: string) bool", "Set environment variable")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "workDir", "?string", "pub func workDir() ?string", "Get current working directory")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "setDir", "bool", "pub func setDir(path: string) bool", "Change current working directory")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "exit", "void", "pub func exit(code: i32)", "Terminate process")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "joinPath", "string", "pub func joinPath(a: string, b: string) string", "Join path segments")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "baseName", "string", "pub func baseName(path: string) string", "File base name")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "dirName", "string", "pub func dirName(path: string) string", "Parent directory")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "extName", "string", "pub func extName(path: string) string", "File extension")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "cleanPath", "string", "pub func cleanPath(path: string) string", "Normalize slashes and resolve . / ..")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "fromFileUri", "string", "pub func fromFileUri(uri: string) string", "Convert file:// URI to path")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "toFileUri", "string", "pub func toFileUri(path: string) string", "Convert path to file:// URI")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "isPathWithinRoot", "bool", "pub func isPathWithinRoot(root: string, candidate: string) bool", "Check workspace path containment")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "readDir", "list.StrList", "pub func readDir(path: string) list.StrList", "List directory entries")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "isDir", "bool", "pub func isDir(path: string) bool", "Check if path is a directory")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "makeDirAll", "bool", "pub func makeDirAll(path: string) bool", "Create directory hierarchy recursively")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "removeDirAll", "bool", "pub func removeDirAll(path: string) bool", "Remove directory tree recursively")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "rename", "bool", "pub func rename(oldPath: string, newPath: string) bool", "Rename file or directory")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "moveFile", "bool", "pub func moveFile(src: string, dst: string) bool", "Move file across paths or volumes")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "copyFile", "bool", "pub func copyFile(src: string, dst: string) bool", "Copy file contents")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "walkDir", "list.StrList", "pub func walkDir(root: string) list.StrList", "Recursively walk directory entries")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "makeTempDir", "string", "pub func makeTempDir(prefix: string) string", "Create unique temporary directory")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "isAbsPath", "bool", "pub func isAbsPath(path: string) bool", "Check if path is absolute")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "isWindows", "bool", "pub func isWindows() bool", "True on Windows target")
+        addStdSym(a, mo.symbols, SYM_FUNC, "os", "", "modTime", "?i64", "pub func modTime(path: string) ?i64", "File modification timestamp (Unix seconds)")
+
+        ml := seedStdModule(idx, "std/list", "list")
+        addStdSym(a, ml.symbols, SYM_STRUCT, "list", "", "PtrList", "PtrList", "pub struct PtrList", "Dynamic pointer list")
+        addStdSym(a, ml.symbols, SYM_STRUCT, "list", "", "StrList", "StrList", "pub struct StrList", "Dynamic string list")
+        addStdSym(a, ml.symbols, SYM_STRUCT, "list", "", "I64List", "I64List", "pub struct I64List", "Dynamic i64 list")
+        addStdSym(a, ml.symbols, SYM_STRUCT, "list", "", "U8List", "U8List", "pub struct U8List", "Dynamic u8 byte list")
+        addStdSym(a, ml.symbols, SYM_STRUCT, "list", "", "UsizeList", "UsizeList", "pub struct UsizeList", "Dynamic usize list")
+        addStdSym(a, ml.symbols, SYM_FUNC, "list", "", "newPtrList", "PtrList", "pub func newPtrList() PtrList", "Create PtrList")
+        addStdSym(a, ml.symbols, SYM_FUNC, "list", "", "newStrList", "StrList", "pub func newStrList() StrList", "Create StrList")
+        addStdSym(a, ml.symbols, SYM_FUNC, "list", "", "newI64List", "I64List", "pub func newI64List() I64List", "Create I64List")
+        addStdSym(a, ml.symbols, SYM_FUNC, "list", "", "newU8List", "U8List", "pub func newU8List() U8List", "Create U8List")
+        addStdSym(a, ml.symbols, SYM_FUNC, "list", "", "newUsizeList", "UsizeList", "pub func newUsizeList() UsizeList", "Create UsizeList")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "push", "void", "pub func push(l: *StrList, s: string)", "Append string")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "get", "string", "pub func get(l: *StrList, idx: usize) string", "Get string at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "len", "usize", "pub func len(l: *StrList) usize", "List length")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "contains", "bool", "pub func contains(l: *StrList, s: string) bool", "Membership check")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "indexOf", "isize", "pub func indexOf(l: *StrList, s: string) isize", "Find index or -1")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "insert", "void", "pub func insert(l: *StrList, idx: usize, s: string)", "Insert item at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "removeAt", "string", "pub func removeAt(l: *StrList, idx: usize) string", "Remove and return item at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "clone", "StrList", "pub func clone(l: *StrList) StrList", "Shallow-clone list buffer")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "StrList", "join", "string", "pub func join(l: *StrList, sep: string) string", "Join strings")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "push", "void", "pub func push(l: *U8List, v: u8)", "Append byte")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "get", "u8", "pub func get(l: *U8List, idx: usize) u8", "Get byte at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "contains", "bool", "pub func contains(l: *U8List, v: u8) bool", "Membership check")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "indexOf", "isize", "pub func indexOf(l: *U8List, v: u8) isize", "Find index or -1")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "insert", "void", "pub func insert(l: *U8List, idx: usize, v: u8)", "Insert byte at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "removeAt", "u8", "pub func removeAt(l: *U8List, idx: usize) u8", "Remove byte at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "clone", "U8List", "pub func clone(l: *U8List) U8List", "Clone byte list")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "U8List", "len", "usize", "pub func len(l: *U8List) usize", "List length")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "push", "void", "pub func push(l: *UsizeList, v: usize)", "Append usize")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "get", "usize", "pub func get(l: *UsizeList, idx: usize) usize", "Get usize at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "contains", "bool", "pub func contains(l: *UsizeList, v: usize) bool", "Membership check")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "indexOf", "isize", "pub func indexOf(l: *UsizeList, v: usize) isize", "Find index or -1")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "insert", "void", "pub func insert(l: *UsizeList, idx: usize, v: usize)", "Insert usize at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "removeAt", "usize", "pub func removeAt(l: *UsizeList, idx: usize) usize", "Remove usize at index")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "clone", "UsizeList", "pub func clone(l: *UsizeList) UsizeList", "Clone usize list")
+        addStdSym(a, ml.symbols, SYM_METHOD, "list", "UsizeList", "len", "usize", "pub func len(l: *UsizeList) usize", "List length")
+
+        mm := seedStdModule(idx, "std/map", "map")
+        addStdSym(a, mm.symbols, SYM_STRUCT, "map", "", "StrMap", "StrMap", "pub struct StrMap", "String-keyed hash map")
+        addStdSym(a, mm.symbols, SYM_FUNC, "map", "", "newStrMap", "StrMap", "pub func newStrMap() StrMap", "Create StrMap")
+        addStdSym(a, mm.symbols, SYM_METHOD, "map", "StrMap", "setStr", "void", "pub func setStr(m: *StrMap, key: string, val: string)", "Set string value")
+        addStdSym(a, mm.symbols, SYM_METHOD, "map", "StrMap", "getStr", "?string", "pub func getStr(m: *StrMap, key: string) ?string", "Get string value")
+        addStdSym(a, mm.symbols, SYM_METHOD, "map", "StrMap", "has", "bool", "pub func has(m: *StrMap, key: string) bool", "Check key existence")
+        addStdSym(a, mm.symbols, SYM_METHOD, "map", "StrMap", "remove", "bool", "pub func remove(m: *StrMap, key: string) bool", "Remove key")
+        addStdSym(a, mm.symbols, SYM_METHOD, "map", "StrMap", "len", "usize", "pub func len(m: *StrMap) usize", "Map entry count")
+        addStdSym(a, mm.symbols, SYM_METHOD, "map", "StrMap", "clone", "StrMap", "pub func clone(m: *StrMap) StrMap", "Clone map entries")
+
+        ma := seedStdModule(idx, "std/mem", "mem")
+        addStdSym(a, ma.symbols, SYM_STRUCT, "mem", "", "Arena", "Arena", "pub struct Arena", "Bump-pointer arena allocator")
+        addStdSym(a, ma.symbols, SYM_STRUCT, "mem", "", "ArenaBuf", "ArenaBuf", "pub struct ArenaBuf", "Growable byte buffer backed by *Arena")
+        addStdSym(a, ma.symbols, SYM_FUNC, "mem", "", "createWorkspaceArena", "Arena", "pub func createWorkspaceArena() Arena", "Create 1 MiB workspace arena")
+        addStdSym(a, ma.symbols, SYM_FUNC, "mem", "", "createScratchArena", "Arena", "pub func createScratchArena() Arena", "Create 256 KiB scratch arena")
+        addStdSym(a, ma.symbols, SYM_FUNC, "mem", "", "newArenaBuf", "ArenaBuf", "pub func newArenaBuf(a: *Arena, initCap: usize) ArenaBuf", "Create ArenaBuf backed by *Arena")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "Arena", "alloc", "?*u8", "pub func alloc(a: *Arena, size: usize) ?*u8", "Allocate aligned bytes")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "Arena", "reset", "void", "pub func reset(a: *Arena)", "Reset arena in O(1)")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "Arena", "destroy", "void", "pub func destroy(a: *Arena)", "Release all arena memory")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "ArenaBuf", "appendStr", "void", "pub func appendStr(b: *ArenaBuf, s: string)", "Append string to buffer")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "ArenaBuf", "appendLine", "void", "pub func appendLine(b: *ArenaBuf, s: string)", "Append line and newline")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "ArenaBuf", "appendI64", "void", "pub func appendI64(b: *ArenaBuf, v: i64)", "Append formatted signed i64")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "ArenaBuf", "appendU64", "void", "pub func appendU64(b: *ArenaBuf, v: u64)", "Append formatted unsigned u64")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "ArenaBuf", "clear", "void", "pub func clear(b: *ArenaBuf)", "Reset buffer length to 0")
+        addStdSym(a, ma.symbols, SYM_METHOD, "mem", "ArenaBuf", "toString", "string", "pub func toString(b: *ArenaBuf) string", "Materialize NUL-terminated string in arena")
+
+        mj := seedStdModule(idx, "std/json", "json")
+        addStdSym(a, mj.symbols, SYM_STRUCT, "json", "", "JsonValue", "JsonValue", "pub struct JsonValue", "Parsed JSON value")
+        addStdSym(a, mj.symbols, SYM_STRUCT, "json", "", "JsonParseResult", "JsonParseResult", "pub struct JsonParseResult", "JSON parse result")
+        addStdSym(a, mj.symbols, SYM_FUNC, "json", "", "parse", "JsonParseResult", "pub func parse(src: string) JsonParseResult", "Parse JSON string")
+        addStdSym(a, mj.symbols, SYM_FUNC, "json", "", "objectVal", "JsonValue", "pub func objectVal() JsonValue", "Create JSON object")
+        addStdSym(a, mj.symbols, SYM_FUNC, "json", "", "arrayVal", "JsonValue", "pub func arrayVal() JsonValue", "Create JSON array")
+        addStdSym(a, mj.symbols, SYM_FUNC, "json", "", "strVal", "JsonValue", "pub func strVal(s: string) JsonValue", "Create JSON string")
+        addStdSym(a, mj.symbols, SYM_FUNC, "json", "", "intVal", "JsonValue", "pub func intVal(n: i64) JsonValue", "Create JSON int")
+        addStdSym(a, mj.symbols, SYM_FUNC, "json", "", "floatValF64", "JsonValue", "pub func floatValF64(v: f64) JsonValue", "Create JSON float")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "isFloat", "bool", "pub func isFloat(v: *JsonValue) bool", "True for JSON_FLOAT")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "isNumber", "bool", "pub func isNumber(v: *JsonValue) bool", "True for JSON_INT or JSON_FLOAT")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "asFloat", "?f64", "pub func asFloat(v: *JsonValue) ?f64", "Extract float value")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "asFloatStr", "?string", "pub func asFloatStr(v: *JsonValue) ?string", "Extract numeric string")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "getFloat", "?f64", "pub func getFloat(v: *JsonValue, key: string) ?f64", "Get float property")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "getFloatStr", "?string", "pub func getFloatStr(v: *JsonValue, key: string) ?string", "Get float property as string")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "clone", "JsonValue", "pub func clone(v: *JsonValue) JsonValue", "Deep-clone JSON value")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "objSet", "bool", "pub func objSet(v: *JsonValue, key: string, item: JsonValue) bool", "Set object field")
+        addStdSym(a, mj.symbols, SYM_METHOD, "json", "JsonValue", "stringify", "string", "pub func stringify(v: *JsonValue) string", "Serialize to JSON string")
+
+        mt := seedStdModule(idx, "std/time", "time")
+        addStdSym(a, mt.symbols, SYM_FUNC, "time", "", "nowMs", "i64", "pub func nowMs() i64", "Monotonic milliseconds")
+        addStdSym(a, mt.symbols, SYM_FUNC, "time", "", "nowNs", "i64", "pub func nowNs() i64", "Monotonic nanoseconds")
+        addStdSym(a, mt.symbols, SYM_FUNC, "time", "", "sleepMs", "void", "pub func sleepMs(ms: i64)", "Sleep for milliseconds")
+
+        mh := seedStdModule(idx, "std/hash", "hash")
+        addStdSym(a, mh.symbols, SYM_FUNC, "hash", "", "fnv1a64", "u64", "pub func fnv1a64(s: string) u64", "FNV-1a 64-bit hash")
+        addStdSym(a, mh.symbols, SYM_FUNC, "hash", "", "sha256", "string", "pub func sha256(s: string) string", "SHA-256 hex digest")
+
+        mn := seedStdModule(idx, "std/net", "net")
+        addStdSym(a, mn.symbols, SYM_STRUCT, "net", "", "TcpStream", "TcpStream", "pub struct TcpStream", "TCP socket stream")
+        addStdSym(a, mn.symbols, SYM_STRUCT, "net", "", "TcpListener", "TcpListener", "pub struct TcpListener", "TCP listening socket")
+        addStdSym(a, mn.symbols, SYM_STRUCT, "net", "", "NetReadResult", "NetReadResult", "pub struct NetReadResult", "TCP read result")
+        addStdSym(a, mn.symbols, SYM_FIELD, "net", "NetReadResult", "ok", "bool", "pub ok: bool", "Success flag")
+        addStdSym(a, mn.symbols, SYM_FIELD, "net", "NetReadResult", "eof", "bool", "pub eof: bool", "EOF flag")
+        addStdSym(a, mn.symbols, SYM_FIELD, "net", "NetReadResult", "errCode", "i32", "pub errCode: i32", "OS error code")
+        addStdSym(a, mn.symbols, SYM_FIELD, "net", "NetReadResult", "data", "string", "pub data: string", "Payload string")
+        addStdSym(a, mn.symbols, SYM_FUNC, "net", "", "connect", "?TcpStream", "pub func connect(host: string, port: u16) ?TcpStream", "Connect TCP socket")
+        addStdSym(a, mn.symbols, SYM_FUNC, "net", "", "listen", "?TcpListener", "pub func listen(host: string, port: u16, backlog: i32) ?TcpListener", "Listen on TCP port")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpListener", "localPort", "u16", "pub func localPort(l: *TcpListener) u16", "Bound local TCP port")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpListener", "accept", "?TcpStream", "pub func accept(l: *TcpListener) ?TcpStream", "Accept incoming client stream")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpListener", "close", "void", "pub func close(l: *TcpListener)", "Close listener")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpStream", "setTimeout", "bool", "pub func setTimeout(s: *TcpStream, timeoutMs: i64) bool", "Set read/write timeout")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpStream", "setReadTimeout", "bool", "pub func setReadTimeout(s: *TcpStream, timeoutMs: i64) bool", "Set read timeout")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpStream", "read", "NetReadResult", "pub func read(s: *TcpStream, maxBytes: usize) NetReadResult", "Read from socket")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpStream", "write", "isize", "pub func write(s: *TcpStream, data: string) isize", "Write string to socket")
+        addStdSym(a, mn.symbols, SYM_METHOD, "net", "TcpStream", "close", "void", "pub func close(s: *TcpStream)", "Close stream")
+
+        mh2 := seedStdModule(idx, "std/http", "http")
+        addStdSym(a, mh2.symbols, SYM_STRUCT, "http", "", "Request", "Request", "pub struct Request", "Incoming HTTP/1.1 request")
+        addStdSym(a, mh2.symbols, SYM_STRUCT, "http", "", "Response", "Response", "pub struct Response", "HTTP/1.1 response")
+        addStdSym(a, mh2.symbols, SYM_STRUCT, "http", "", "HttpResult", "HttpResult", "pub struct HttpResult", "HTTP request result")
+        addStdSym(a, mh2.symbols, SYM_STRUCT, "http", "", "Server", "Server", "pub struct Server", "HTTP/1.1 server")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Request", "method", "string", "pub method: string", "HTTP method")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Request", "path", "string", "pub path: string", "Request path")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Request", "rawTarget", "string", "pub rawTarget: string", "Raw target URI")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Request", "query", "string", "pub query: string", "Query string")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Request", "version", "string", "pub version: string", "HTTP version")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Request", "headers", "map.StrMap", "pub headers: map.StrMap", "Lowercased headers")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Request", "body", "string", "pub body: string", "Request body")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Response", "status", "i32", "pub status: i32", "HTTP status code")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Response", "reason", "string", "pub reason: string", "HTTP reason phrase")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Response", "headers", "map.StrMap", "pub headers: map.StrMap", "Response headers")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "Response", "body", "string", "pub body: string", "Response body")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "HttpResult", "ok", "bool", "pub ok: bool", "Success flag")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "HttpResult", "errMsg", "string", "pub errMsg: string", "Error message")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "HttpResult", "errCode", "i32", "pub errCode: i32", "Error status code")
+        addStdSym(a, mh2.symbols, SYM_FIELD, "http", "HttpResult", "value", "Response", "pub value: Response", "Response payload")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "reasonPhrase", "string", "pub func reasonPhrase(status: i32) string", "Standard HTTP reason phrase")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "response", "Response", "pub func response(status: i32, body: string, contentType: string = \"application/octet-stream\") Response", "Build HTTP response")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "text", "Response", "pub func text(status: i32, body: string) Response", "Build text/plain response")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "html", "Response", "pub func html(status: i32, body: string) Response", "Build text/html response")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "json", "Response", "pub func json(status: i32, body: string) Response", "Build application/json response")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "request", "HttpResult", "pub func request(method: string, url: string, body: string = \"\", contentType: string = \"\", headers: ?*map.StrMap = null, timeoutMs: i64 = 5000) HttpResult", "Perform HTTP/1.1 request")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "get", "HttpResult", "pub func get(url: string, timeoutMs: i64 = 5000) HttpResult", "HTTP GET request")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "post", "HttpResult", "pub func post(url: string, body: string, contentType: string = \"application/json\", timeoutMs: i64 = 5000) HttpResult", "HTTP POST request")
+        addStdSym(a, mh2.symbols, SYM_FUNC, "http", "", "listen", "Server", "pub func listen(addr: string, backlog: i32 = 64) Server", "Bind HTTP/1.1 server")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Request", "header", "?string", "pub func header(self: *Request, name: string) ?string", "Get request header")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Response", "header", "?string", "pub func header(self: *Response, name: string) ?string", "Get response header")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Response", "setHeader", "void", "pub func setHeader(self: *Response, name: string, value: string)", "Set response header")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "HttpResult", "isOk", "bool", "pub func isOk(self: *HttpResult) bool", "Check HTTP result ok")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "HttpResult", "isErr", "bool", "pub func isErr(self: *HttpResult) bool", "Check HTTP result error")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "HttpResult", "unwrap", "Response", "pub func unwrap(self: *HttpResult) Response", "Unwrap HTTP response")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "HttpResult", "error", "string", "pub func error(self: *HttpResult) string", "Get error message")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "isOk", "bool", "pub func isOk(self: *Server) bool", "Check server bind ok")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "error", "string", "pub func error(self: *Server) string", "Server error message")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "port", "u16", "pub func port(self: *Server) u16", "Bound TCP port")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "handle", "void", "pub func handle(self: *Server, method: string, path: string, handler: func(Request) Response)", "Register HTTP route")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "dispatch", "Response", "pub func dispatch(self: *Server, req: Request) Response", "Dispatch request")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "acceptOnce", "bool", "pub func acceptOnce(self: *Server) bool", "Accept and handle one request")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "serve", "void", "pub func serve(self: *Server)", "Serve incoming HTTP connections")
+        addStdSym(a, mh2.symbols, SYM_METHOD, "http", "Server", "close", "void", "pub func close(self: *Server)", "Close HTTP server")
+
+        mat := seedStdModule(idx, "std/atomic", "atomic")
+        addStdSym(a, mat.symbols, SYM_STRUCT, "atomic", "", "AtomicI64", "AtomicI64", "pub struct AtomicI64", "Atomic signed 64-bit integer")
+        addStdSym(a, mat.symbols, SYM_STRUCT, "atomic", "", "AtomicBool", "AtomicBool", "pub struct AtomicBool", "Atomic boolean")
+        addStdSym(a, mat.symbols, SYM_FUNC, "atomic", "", "atomicI64", "AtomicI64", "pub func atomicI64(init: i64) AtomicI64", "Create AtomicI64")
+        addStdSym(a, mat.symbols, SYM_FUNC, "atomic", "", "atomicBool", "AtomicBool", "pub func atomicBool(init: bool) AtomicBool", "Create AtomicBool")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicI64", "load", "i64", "pub func load(self: *AtomicI64) i64", "Atomic load")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicI64", "store", "void", "pub func store(self: *AtomicI64, val: i64)", "Atomic store")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicI64", "add", "i64", "pub func add(self: *AtomicI64, delta: i64) i64", "Atomic fetch-add")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicI64", "sub", "i64", "pub func sub(self: *AtomicI64, delta: i64) i64", "Atomic fetch-sub")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicI64", "swap", "i64", "pub func swap(self: *AtomicI64, val: i64) i64", "Atomic swap")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicI64", "swapIf", "bool", "pub func swapIf(self: *AtomicI64, expected: i64, desired: i64) bool", "Atomic compare-and-swap")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicBool", "load", "bool", "pub func load(self: *AtomicBool) bool", "Atomic load")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicBool", "store", "void", "pub func store(self: *AtomicBool, val: bool)", "Atomic store")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicBool", "add", "bool", "pub func add(self: *AtomicBool, delta: bool) bool", "Atomic boolean add")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicBool", "sub", "bool", "pub func sub(self: *AtomicBool, delta: bool) bool", "Atomic boolean sub")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicBool", "loadInt", "i64", "pub func loadInt(self: *AtomicBool) i64", "Load as integer")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicBool", "swap", "bool", "pub func swap(self: *AtomicBool, val: bool) bool", "Atomic swap")
+        addStdSym(a, mat.symbols, SYM_METHOD, "atomic", "AtomicBool", "swapIf", "bool", "pub func swapIf(self: *AtomicBool, expected: bool, desired: bool) bool", "Atomic compare-and-swap")
+
+        mth := seedStdModule(idx, "std/thread", "thread")
+        addStdSym(a, mth.symbols, SYM_STRUCT, "thread", "", "Thread", "Thread", "pub struct Thread", "Spawned OS thread handle")
+        addStdSym(a, mth.symbols, SYM_FUNC, "thread", "", "spawn", "Thread", "pub func spawn(fn: func() i64) Thread", "Spawn new OS thread")
+        addStdSym(a, mth.symbols, SYM_FUNC, "thread", "", "sleepMs", "void", "pub func sleepMs(ms: i64)", "Sleep current thread")
+        addStdSym(a, mth.symbols, SYM_FUNC, "thread", "", "switch", "void", "pub func switch()", "Yield OS thread")
+        addStdSym(a, mth.symbols, SYM_FUNC, "thread", "", "cpuCount", "i64", "pub func cpuCount() i64", "Available logical CPU count")
+        addStdSym(a, mth.symbols, SYM_FUNC, "thread", "", "currentId", "i64", "pub func currentId() i64", "Current OS thread ID")
+        addStdSym(a, mth.symbols, SYM_METHOD, "thread", "Thread", "isValid", "bool", "pub func isValid(self: *Thread) bool", "Check valid thread handle")
+        addStdSym(a, mth.symbols, SYM_METHOD, "thread", "Thread", "isDone", "bool", "pub func isDone(self: *Thread) bool", "Check thread completion")
+        addStdSym(a, mth.symbols, SYM_METHOD, "thread", "Thread", "join", "i64", "pub func join(self: *Thread) i64", "Wait for thread exit")
+        addStdSym(a, mth.symbols, SYM_METHOD, "thread", "Thread", "detach", "bool", "pub func detach(self: *Thread) bool", "Detach thread handle")
+    }
+
+    func indexSource(idx: *WorkspaceIndex, scratch: *mem.Arena, uri: string, path: string, text: string, isStd: bool) {
+        h := vfs.fnvHashStr(text)
+        existing := idx.findModuleByUri(uri)
+        if existing != null {
+            let m: *ModuleEntry = existing
+            if m.contentHash == h && m.contentHash != 0 {
+                return
+            }
+            lexRes := lexer.tokenize(scratch, text)
+            prog := parser.parse(scratch, lexRes)
+            if !m.hasModArena {
+                m.modArena = mem.createArena(65536)
+                m.hasModArena = true
+            } else {
+                m.modArena.reset()
+            }
+            m.contentHash = h
+            m.symbols = idx.extractProgramSymbolsInto(&m.modArena, m.uri, m.pkgName, prog, m.isStd)
+            return
+        }
+        lexRes := lexer.tokenize(scratch, text)
+        prog := parser.parse(scratch, lexRes)
+        pkgName := pkgNameFromPath(idx.arena, path)
+        storedUri := arena_util.arenaDupStr(idx.arena, uri)
+        m := arena_util.arenaAllocRaw(idx.arena, sizeof(ModuleEntry)) as *ModuleEntry
+        m.uri = storedUri
+        m.path = arena_util.arenaDupStr(idx.arena, os.cleanPath(path))
+        m.pkgName = pkgName
+        m.isStd = isStd
+        m.contentHash = h
+        m.modTime = 0
+        m.hasModArena = true
+        m.modArena = mem.createArena(65536)
+        m.symbols = idx.extractProgramSymbolsInto(&m.modArena, storedUri, pkgName, prog, isStd)
+        idx.modules.push(m as *u8)
+    }
+
+    func indexDiskFile(idx: *WorkspaceIndex, scratch: *mem.Arena, path: string, isStd: bool) {
+        res := io.readFile(path)
+        if !res.ok {
+            return
+        }
+        uri := os.toFileUri(path)
+        idx.indexSource(scratch, uri, path, res.text, isStd)
+    }
+
+    func scanWorkspace(idx: *WorkspaceIndex, v: *vfs.Vfs, scratch: *mem.Arena) {
+        if bytes.strLen(v.workspaceRoot) > 0 {
+            idx.workspaceRoot = arena_util.arenaDupStr(idx.arena, v.workspaceRoot)
+        }
+        files := v.collectWorkspaceFiles(scratch)
+        n := files.len()
+        let i: usize = 0
+        while i < n {
+            fpath := (files.get(i) as *u8) as string
+            txt := v.readText(fpath)
+            if txt != null {
+                let s: string = txt
+                idx.indexSource(scratch, os.toFileUri(fpath), fpath, s, false)
+            }
+            i = i + 1
+        }
+    }
+
+    func tryIndexCandidate(idx: *WorkspaceIndex, scratch: *mem.Arena, root: string, impPath: string, impBase: string, isStd: bool, depth: usize) bool {
+        if bytes.strLen(root) == 0 || !os.isDir(root) {
+            return false
+        }
+        let cand1: string = os.cleanPath(os.joinPath(root, arena_util.arenaConcat(scratch, impPath, ".sib")))
+        let cand2: string = os.cleanPath(os.joinPath(os.joinPath(root, impPath), arena_util.arenaConcat(scratch, impBase, ".sib")))
+        let chosen: string = ""
+        if !os.isDir(cand1) {
+            fd1 := __sys_open(cand1, 0, 0)
+            if fd1 >= 0 {
+                __sys_close(fd1)
+                chosen = cand1
+            }
+        }
+        if bytes.strLen(chosen) == 0 && !os.isDir(cand2) {
+            fd2 := __sys_open(cand2, 0, 0)
+            if fd2 >= 0 {
+                __sys_close(fd2)
+                chosen = cand2
+            }
+        }
+        if bytes.strLen(chosen) == 0 {
+            return false
+        }
+        curUri := os.toFileUri(chosen)
+        existingMod := idx.findModuleByUri(curUri)
+        let mtVal: i64 = 0
+        mtCheck := os.modTime(chosen)
+        if mtCheck != null {
+            mtVal = mtCheck
+        }
+        if existingMod != null {
+            let em: *ModuleEntry = existingMod
+            if em.isStd || (em.modTime == mtVal && mtVal != 0) {
+                return true
+            }
+            res := io.readFile(chosen)
+            if !res.ok {
+                return true
+            }
+            nh := vfs.fnvHashStr(res.text)
+            if nh == em.contentHash && em.contentHash != 0 {
+                em.modTime = mtVal
+                return true
+            }
+            lexRes := lexer.tokenize(scratch, res.text)
+            depProg := parser.parse(scratch, lexRes)
+            if !em.hasModArena {
+                em.modArena = mem.createArena(65536)
+                em.hasModArena = true
+            } else {
+                em.modArena.reset()
+            }
+            em.contentHash = nh
+            em.modTime = mtVal
+            em.symbols = idx.extractProgramSymbolsInto(&em.modArena, em.uri, em.pkgName, depProg, isStd)
+            if depth < 4 {
+                idx.resolveProgramImportsRec(scratch, chosen, depProg, depth + 1)
+            }
+            return true
+        }
+        res := io.readFile(chosen)
+        if !res.ok {
+            return false
+        }
+        lexRes := lexer.tokenize(scratch, res.text)
+        depProg := parser.parse(scratch, lexRes)
+        pkgName := pkgNameFromPath(idx.arena, chosen)
+        storedUri := arena_util.arenaDupStr(idx.arena, curUri)
+        m := arena_util.arenaAllocRaw(idx.arena, sizeof(ModuleEntry)) as *ModuleEntry
+        m.uri = storedUri
+        m.path = arena_util.arenaDupStr(idx.arena, chosen)
+        m.pkgName = pkgName
+        m.isStd = isStd
+        m.contentHash = vfs.fnvHashStr(res.text)
+        m.modTime = mtVal
+        m.hasModArena = true
+        m.modArena = mem.createArena(65536)
+        m.symbols = idx.extractProgramSymbolsInto(&m.modArena, storedUri, pkgName, depProg, isStd)
+        idx.modules.push(m as *u8)
+        if depth < 4 {
+            idx.resolveProgramImportsRec(scratch, chosen, depProg, depth + 1)
+        }
+        true
+    }
+
+    func lookupImportCache(idx: *WorkspaceIndex, cacheKey: string) ?string {
+        n := idx.importCache.len()
+        let i: usize = 0
+        while i < n {
+            ce := idx.importCache.get(i) as *ImportCacheEntry
+            if ce.key == cacheKey {
+                return ce.chosenPath
+            }
+            i = i + 1
+        }
+        null
+    }
+
+    func putImportCache(idx: *WorkspaceIndex, cacheKey: string, chosenPath: string) {
+        if idx.lookupImportCache(cacheKey) != null {
+            return
+        }
+        ce := arena_util.arenaAllocRaw(idx.arena, sizeof(ImportCacheEntry)) as *ImportCacheEntry
+        ce.key = arena_util.arenaDupStr(idx.arena, cacheKey)
+        ce.chosenPath = arena_util.arenaDupStr(idx.arena, chosenPath)
+        idx.importCache.push(ce as *u8)
+    }
+
+    func resolveSingleImport(idx: *WorkspaceIndex, scratch: *mem.Arena, fromFilePath: string, impPath: string, depth: usize) {
+        if bytes.strLen(impPath) == 0 || bytes.strContains(impPath, "..") || bytes.strContains(impPath, ":") {
+            return
+        }
+        if bytes.strStartsWith(impPath, "/") || bytes.strStartsWith(impPath, "\\") {
+            return
+        }
+        // Extract base name (last path segment)
+        let n: usize = bytes.strLen(impPath)
+        let lastSlash: isize = -1
+        let si: usize = 0
+        while si < n {
+            let b: u8 = bytes.strByteAt(impPath, si)
+            if b == u8(47) || b == u8(92) {
+                lastSlash = isize(si)
+            }
+            si = si + 1
+        }
+        let impBase: string = if lastSlash >= 0 : arena_util.arenaSlice(scratch, impPath, usize(lastSlash + 1), n) ?: impPath
+        if bytes.strLen(impBase) == 0 {
+            return
+        }
+
+        if bytes.strStartsWith(impPath, "std/") {
+            if idx.findModuleByPkg(impBase) != null {
+                return
+            }
+            stdDirOpt := os.getenv("SIBE_STD")
+            if stdDirOpt != null {
+                let stdRoot: string = os.cleanPath(stdDirOpt)
+                sub := arena_util.arenaSlice(scratch, impPath, 4, n)
+                idx.tryIndexCandidate(scratch, stdRoot, sub, impBase, true, depth)
+            }
+            return
+        }
+
+        cacheKey := if bytes.strLen(fromFilePath) > 0 :
+            arena_util.arenaConcat(scratch, os.cleanPath(os.dirName(fromFilePath)), arena_util.arenaConcat(scratch, "|", impPath)) ?: impPath
+        cached := idx.lookupImportCache(cacheKey)
+        if cached != null {
+            cRoot := cached
+            idx.tryIndexCandidate(scratch, cRoot, impPath, impBase, false, depth)
+            return
+        }
+
+        // Check importing file's directory and ancestor roots (so nested subpackages like src/analysis/ -> src/ resolve)
+        if bytes.strLen(fromFilePath) > 0 {
+            let curDir: string = os.cleanPath(os.dirName(fromFilePath))
+            let up: usize = 0
+            while up < 5 && bytes.strLen(curDir) > 0 {
+                if idx.tryIndexCandidate(scratch, curDir, impPath, impBase, false, depth) {
+                    idx.putImportCache(cacheKey, curDir)
+                    return
+                }
+                parent := os.cleanPath(os.dirName(curDir))
+                if parent == curDir {
+                    break
+                }
+                curDir = parent
+                up = up + 1
+            }
+        }
+
+        if bytes.strLen(idx.workspaceRoot) > 0 {
+            if idx.tryIndexCandidate(scratch, idx.workspaceRoot, impPath, impBase, false, depth) {
+                idx.putImportCache(cacheKey, idx.workspaceRoot)
+                return
+            }
+            srcSub := os.cleanPath(os.joinPath(idx.workspaceRoot, "src"))
+            if idx.tryIndexCandidate(scratch, srcSub, impPath, impBase, false, depth) {
+                idx.putImportCache(cacheKey, srcSub)
+            }
+        }
+    }
+
+    func resolveProgramImportsRec(idx: *WorkspaceIndex, scratch: *mem.Arena, fromFilePath: string, prog: *parser.Program, depth: usize) {
+        if depth > 4 {
+            return
+        }
+        let ii: usize = 0
+        while ii < prog.imports.len() {
+            imp := prog.imports.get(ii) as *parser.ImportNode
+            idx.resolveSingleImport(scratch, fromFilePath, imp.path, depth)
+            ii = ii + 1
+        }
+    }
+
+    func resolveProgramImports(idx: *WorkspaceIndex, scratch: *mem.Arena, fromFilePath: string, prog: *parser.Program) {
+        idx.resolveProgramImportsRec(scratch, fromFilePath, prog, 0)
+    }
+
+    func findModuleByPkg(idx: *WorkspaceIndex, pkg: string) ?*ModuleEntry {
+        n := idx.modules.len()
+        let i: usize = 0
+        while i < n {
+            m := idx.modules.get(i) as *ModuleEntry
+            if m.pkgName == pkg {
+                return m
+            }
+            i = i + 1
+        }
+        null
+    }
+
+    func findSymbolInPkg(idx: *WorkspaceIndex, pkg: string, ownerType: string, name: string) ?*WsSymbol {
+        mOpt := idx.findModuleByPkg(pkg)
+        if mOpt == null {
+            return null
+        }
+        let m: *ModuleEntry = mOpt
+        n := m.symbols.len()
+        let i: usize = 0
+        while i < n {
+            s := m.symbols.get(i) as *WsSymbol
+            if s.name == name && s.ownerType == ownerType {
+                return s
+            }
+            i = i + 1
+        }
+        null
+    }
+}

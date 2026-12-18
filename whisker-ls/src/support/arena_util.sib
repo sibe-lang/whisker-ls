@@ -1,0 +1,325 @@
+import {
+    std/bytes
+    std/mem
+}
+
+const MAX_ARENA_ELEMS: usize = 576460752303423487
+const MAX_ARENA_BYTES: usize = 1073741824
+
+pub {
+    struct ArenaList {
+        arena: *mem.Arena,
+        items: *usize,
+        len: usize,
+        cap: usize
+    }
+
+    struct ArenaBuf {
+        arena: *mem.Arena,
+        data: *u8,
+        len: usize,
+        cap: usize
+    }
+
+    func arenaAllocRaw(a: *mem.Arena, sz: usize) *u8 {
+        p := a.allocZeroed(sz)
+        if p == null : panic("whisker-ls: scratch/workspace arena out of memory (requested {} bytes)", sz)
+        let raw: *u8 = p
+        raw
+    }
+
+    func arenaDupStr(a: *mem.Arena, s: string) string {
+        res := a.dupStr(s)
+        if res == null : panic("whisker-ls: arena dupStr out of memory")
+        let out: string = res
+        out
+    }
+
+    func arenaSlicePtr(a: *mem.Arena, srcPtr: *u8, slen: usize, start: usize, end: usize) string {
+        s0 := if start > slen : slen ?: start
+        e0 := if end > slen : slen ?: end
+        if e0 <= s0 {
+            return ""
+        }
+        n := e0 - s0
+        p := a.alloc(n + 1)
+        if p == null : panic("whisker-ls: arenaSlicePtr out of memory")
+        let buf: *u8 = p
+        __memcpy(buf, __ptr_add(srcPtr, s0), n)
+        buf[n] = '\0'
+        __ptr_to_str(buf)
+    }
+
+    func arenaSlice(a: *mem.Arena, s: string, start: usize, end: usize) string {
+        slen := __str_len(s)
+        arenaSlicePtr(a, __str_to_ptr(s), slen, start, end)
+    }
+
+    func arenaConcat(a: *mem.Arena, s1: string, s2: string) string {
+        l1 := __str_len(s1)
+        l2 := __str_len(s2)
+        p := a.alloc(l1 + l2 + 1)
+        if p == null : panic("whisker-ls: arenaConcat out of memory")
+        let buf: *u8 = p
+        if l1 > 0 {
+            __memcpy(buf, __str_to_ptr(s1), l1)
+        }
+        if l2 > 0 {
+            __memcpy(__ptr_add(buf, l1), __str_to_ptr(s2), l2)
+        }
+        buf[l1 + l2] = '\0'
+        __ptr_to_str(buf)
+    }
+
+    func newArenaList(a: *mem.Arena, initCap: usize) *ArenaList {
+        c := if initCap < 8 : usize(8) ?: initCap
+        if c > MAX_ARENA_ELEMS : panic("ArenaList: capacity overflow")
+        raw := arenaAllocRaw(a, c * 8)
+        hdr := arenaAllocRaw(a, sizeof(ArenaList)) as *ArenaList
+        hdr.arena = a
+        hdr.items = raw as *usize
+        hdr.len = 0
+        hdr.cap = c
+        hdr
+    }
+
+    func newArenaBuf(a: *mem.Arena, initCap: usize) *ArenaBuf {
+        c := if initCap < 32 : usize(32) ?: initCap
+        raw := arenaAllocRaw(a, c)
+        hdr := arenaAllocRaw(a, sizeof(ArenaBuf)) as *ArenaBuf
+        hdr.arena = a
+        hdr.data = raw
+        hdr.len = 0
+        hdr.cap = c
+        hdr
+    }
+}
+
+pub impl ArenaList {
+    func len(l: *ArenaList) usize {
+        l.len
+    }
+
+    func clear(l: *ArenaList) {
+        l.len = 0
+    }
+
+    func pop(l: *ArenaList) {
+        if l.len > 0 {
+            l.len = l.len - 1
+        }
+    }
+
+    func get(l: *ArenaList, idx: usize) *u8 {
+        if idx >= l.len : panic("ArenaList.get: index {} out of bounds (len={})", idx, l.len)
+        l.items[idx] as *u8
+    }
+
+    func set(l: *ArenaList, idx: usize, item: *u8) {
+        if idx >= l.len : panic("ArenaList.set: index {} out of bounds (len={})", idx, l.len)
+        l.items[idx] = item as usize
+    }
+
+    func push(l: *ArenaList, item: *u8) {
+        if l.len >= l.cap {
+            newCap := if l.cap == 0 : usize(8) ?: (if l.cap > MAX_ARENA_ELEMS / 2 : MAX_ARENA_ELEMS ?: l.cap * 2)
+            newRaw := arenaAllocRaw(l.arena, newCap * 8)
+            if l.len > 0 {
+                __memcpy(newRaw, l.items as *u8, l.len * 8)
+            }
+            l.items = newRaw as *usize
+            l.cap = newCap
+        }
+        l.items[l.len] = item as usize
+        l.len = l.len + 1
+    }
+}
+
+pub impl ArenaBuf {
+    func len(b: *ArenaBuf) usize {
+        b.len
+    }
+
+    func clear(b: *ArenaBuf) {
+        b.len = 0
+    }
+
+    func lastByte(b: *ArenaBuf) i32 {
+        if b.len == 0 {
+            return -1
+        }
+        i32(b.data[b.len - 1])
+    }
+
+    func pop(b: *ArenaBuf) {
+        if b.len > 0 {
+            b.len = b.len - 1
+        }
+    }
+
+    func ensure(b: *ArenaBuf, needed: usize) {
+        if needed > MAX_ARENA_BYTES : panic("ArenaBuf: capacity overflow")
+        if needed <= b.cap {
+            return
+        }
+        let nc: usize = if b.cap == 0 : usize(32) ?: b.cap
+        while nc < needed {
+            if nc > MAX_ARENA_BYTES / 2 {
+                nc = needed
+            } else {
+                nc = nc * 2
+            }
+        }
+        nr := arenaAllocRaw(b.arena, nc)
+        if b.len > 0 {
+            __memcpy(nr, b.data, b.len)
+        }
+        b.data = nr
+        b.cap = nc
+    }
+
+    func push(b: *ArenaBuf, ch: u8) {
+        b.ensure(b.len + 1)
+        b.data[b.len] = ch
+        b.len = b.len + 1
+    }
+
+    func appendRaw(b: *ArenaBuf, src: *u8, n: usize) {
+        if n == 0 {
+            return
+        }
+        b.ensure(b.len + n)
+        __memcpy(__ptr_add(b.data, b.len), src, n)
+        b.len = b.len + n
+    }
+
+    func appendBuf(b: *ArenaBuf, other: *ArenaBuf) {
+        if other.len > 0 {
+            b.appendRaw(other.data, other.len)
+        }
+    }
+
+    func appendStr(b: *ArenaBuf, s: string) {
+        n := __str_len(s)
+        b.appendRaw(__str_to_ptr(s), n)
+    }
+
+    func appendSlicePtr(b: *ArenaBuf, srcPtr: *u8, slen: usize, start: usize, end: usize) {
+        s0 := if start > slen : slen ?: start
+        e0 := if end > slen : slen ?: end
+        if e0 <= s0 {
+            return
+        }
+        b.appendRaw(__ptr_add(srcPtr, s0), e0 - s0)
+    }
+
+    func appendSlice(b: *ArenaBuf, s: string, start: usize, end: usize) {
+        slen := __str_len(s)
+        b.appendSlicePtr(__str_to_ptr(s), slen, start, end)
+    }
+
+    func appendU64(b: *ArenaBuf, v: u64) {
+        if v == 0 {
+            b.push('0')
+            return
+        }
+        let val: u64 = v
+        let tmp: [u8; 24] = [
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0
+        ]
+        let n: usize = 0
+        while val > 0 {
+            rem := val % 10
+            tmp[n] = '0' + u8(rem)
+            n = n + 1
+            val = val / 10
+        }
+        while n > 0 {
+            n = n - 1
+            b.push(tmp[n])
+        }
+    }
+
+    func toString(b: *ArenaBuf) string {
+        out := arenaAllocRaw(b.arena, b.len + 1)
+        if b.len > 0 {
+            __memcpy(out, b.data, b.len)
+        }
+        out[b.len] = '\0'
+        __ptr_to_str(out)
+    }
+
+    func appendI64(b: *ArenaBuf, v: i64) {
+        if v < 0 {
+            b.push('-')
+            if v == (-9223372036854775807 - 1) {
+                b.appendStr("9223372036854775808")
+                return
+            }
+            b.appendU64(u64(0 - v))
+            return
+        }
+        b.appendU64(u64(v))
+    }
+
+    func appendJsonStr(b: *ArenaBuf, s: string) {
+        b.push('"')
+        slen := __str_len(s)
+        p := s as *u8
+        let i: usize = 0
+        while i < slen {
+            ch := p[i]
+            if ch == '"' {
+                b.appendStr("\\\"")
+            } else if ch == '\\' {
+                b.appendStr("\\\\")
+            } else if ch == u8(10) {
+                b.appendStr("\\n")
+            } else if ch == u8(13) {
+                b.appendStr("\\r")
+            } else if ch == u8(9) {
+                b.appendStr("\\t")
+            } else if ch < u8(32) {
+                b.appendStr("\\u00")
+                hi := (ch >> 4) & u8(15)
+                lo := ch & u8(15)
+                b.push(if hi < u8(10) : ('0' + hi) ?: ('a' + (hi - u8(10))))
+                b.push(if lo < u8(10) : ('0' + lo) ?: ('a' + (lo - u8(10))))
+            } else {
+                b.push(ch)
+            }
+            i = i + 1
+        }
+        b.push('"')
+    }
+}
+
+func writeAllFd(fd: isize, data: *u8, total: usize) bool {
+    let off: usize = 0
+    while off < total {
+        n := __sys_write_fd(fd, __ptr_add(data, off), total - off)
+        if n <= 0 {
+            return false
+        }
+        off = off + usize(n)
+    }
+    true
+}
+
+pub {
+    func writeLspFrameArena(scratch: *mem.Arena, body: *ArenaBuf) bool {
+        hdr := newArenaBuf(scratch, 48)
+        hdr.appendStr("Content-Length: ")
+        hdr.appendU64(u64(body.len))
+        hdr.appendStr("\r\n\r\n")
+        if !writeAllFd(1, hdr.data, hdr.len) {
+            return false
+        }
+        if body.len == 0 {
+            return true
+        }
+        writeAllFd(1, body.data, body.len)
+    }
+}

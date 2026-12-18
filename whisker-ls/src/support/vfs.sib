@@ -1,0 +1,264 @@
+import {
+    std/bytes
+    std/io
+    std/json
+    std/list
+    std/mem
+    std/os
+    support/arena_util
+}
+
+pub {
+    struct VfsDoc {
+        pub uri: string,
+        pub path: string,
+        pub text: string,
+        pub textHash: u64,
+        pub version: i64,
+        pub isOpen: bool,
+        pub hasTextArena: bool,
+        pub textArena: mem.Arena
+    }
+
+    func fnvHashStr(s: string) u64 {
+        let h: u64 = 14695981039346656037
+        p := __str_to_ptr(s)
+        let i: usize = 0
+        while p[i] != '\0' {
+            h = (h ^ u64(p[i])) * 1099511628211
+            i = i + 1
+        }
+        if h == 0 { return 1 }
+        h
+    }
+
+    struct Vfs {
+        arena: *mem.Arena,
+        pub workspaceRoot: string,
+        pub docs: *arena_util.ArenaList
+    }
+
+    func newVfs(wsArena: *mem.Arena) *Vfs {
+        v := arena_util.arenaAllocRaw(wsArena, sizeof(Vfs)) as *Vfs
+        v.arena = wsArena
+        v.workspaceRoot = ""
+        v.docs = arena_util.newArenaList(wsArena, 32)
+        v
+    }
+}
+
+func normalizePathKey(p: string) string {
+    os.cleanPath(p)
+}
+
+func isSkippedDir(name: string) bool {
+    name == ".git" || name == "node_modules" || name == "target" || name == "out" || name == ".vscode"
+}
+
+impl Vfs {
+    func scanDirRec(v: *Vfs, scratch: *mem.Arena, dir: string, outPaths: *arena_util.ArenaList, depth: usize) {
+        if depth > 16 {
+            return
+        }
+        let entries: list.StrList = os.readDir(dir)
+        let n: usize = entries.len()
+        let i: usize = 0
+        while i < n {
+            name := entries.get(i)
+            full := os.cleanPath(os.joinPath(dir, name))
+            if os.isDir(full) {
+                if !isSkippedDir(name) {
+                    v.scanDirRec(scratch, full, outPaths, depth + 1)
+                }
+            } else if os.extName(full) == ".sib" {
+                outPaths.push(arena_util.arenaDupStr(scratch, full) as *u8)
+            }
+            i = i + 1
+        }
+    }
+}
+
+pub impl Vfs {
+    func setWorkspaceRoot(v: *Vfs, root: string) {
+        if bytes.strLen(root) == 0 {
+            v.workspaceRoot = ""
+            return
+        }
+        v.workspaceRoot = arena_util.arenaDupStr(v.arena, os.cleanPath(root))
+    }
+
+    func findByUri(v: *Vfs, uri: string) ?*VfsDoc {
+        n := v.docs.len()
+        let i: usize = 0
+        while i < n {
+            doc := v.docs.get(i) as *VfsDoc
+            if doc.uri == uri {
+                return doc
+            }
+            i = i + 1
+        }
+        null
+    }
+
+    func findByPath(v: *Vfs, path: string) ?*VfsDoc {
+        target := normalizePathKey(path)
+        n := v.docs.len()
+        let i: usize = 0
+        while i < n {
+            doc := v.docs.get(i) as *VfsDoc
+            if doc.path == target {
+                return doc
+            }
+            i = i + 1
+        }
+        null
+    }
+
+    func openDoc(v: *Vfs, uri: string, text: string, version: i64) *VfsDoc {
+        h := fnvHashStr(text)
+        existing := v.findByUri(uri)
+        if existing != null {
+            let doc: *VfsDoc = existing
+            if doc.textHash != h || doc.text != text {
+                if !doc.hasTextArena {
+                    doc.textArena = mem.createArena(65536)
+                    doc.hasTextArena = true
+                } else {
+                    doc.textArena.reset()
+                }
+                doc.text = arena_util.arenaDupStr(&doc.textArena, text)
+                doc.textHash = h
+            }
+            doc.version = version
+            doc.isOpen = true
+            return doc
+        }
+        doc := arena_util.arenaAllocRaw(v.arena, sizeof(VfsDoc)) as *VfsDoc
+        doc.uri = arena_util.arenaDupStr(v.arena, uri)
+        rawPath := os.fromFileUri(uri)
+        doc.path = arena_util.arenaDupStr(v.arena, rawPath)
+        doc.textArena = mem.createArena(65536)
+        doc.hasTextArena = true
+        doc.text = arena_util.arenaDupStr(&doc.textArena, text)
+        doc.textHash = h
+        doc.version = version
+        doc.isOpen = true
+        v.docs.push(doc as *u8)
+        doc
+    }
+
+    func applyChanges(v: *Vfs, scratch: *mem.Arena, uri: string, changes: *json.JsonValue, version: i64) ?*VfsDoc {
+        found := v.findByUri(uri)
+        if found == null {
+            return null
+        }
+        let doc: *VfsDoc = found
+        // Enforce monotonic document versioning: drop out-of-order stale edits
+        if version > 0 && doc.version > 0 && version < doc.version {
+            return doc
+        }
+        let curText: string = doc.text
+        cnt := changes.arrLen()
+        let i: usize = 0
+        while i < cnt {
+            chg := changes.arrGet(i)
+            if chg == null {
+                i = i + 1
+                continue
+            }
+            let chgObj: *json.JsonValue = chg
+            newTextOpt := chgObj.getStr("text")
+            if newTextOpt == null {
+                i = i + 1
+                continue
+            }
+            let replText: string = newTextOpt
+            rangeOpt := chgObj.get("range")
+            if rangeOpt == null {
+                curText = replText
+            } else {
+                let rng: *json.JsonValue = rangeOpt
+                startOpt := rng.get("start")
+                endOpt := rng.get("end")
+                if startOpt != null && endOpt != null {
+                    let sObj: *json.JsonValue = startOpt
+                    let eObj: *json.JsonValue = endOpt
+                    slOpt := sObj.getInt("line")
+                    scOpt := sObj.getInt("character")
+                    elOpt := eObj.getInt("line")
+                    ecOpt := eObj.getInt("character")
+                    if slOpt != null && scOpt != null && elOpt != null && ecOpt != null {
+                        sOff := bytes.lspPosToOffset(curText, usize(slOpt), usize(scOpt))
+                        eOff := bytes.lspPosToOffset(curText, usize(elOpt), usize(ecOpt))
+                        realEnd := if eOff < sOff : sOff ?: eOff
+                        let buf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, bytes.strLen(curText) + bytes.strLen(replText) + 16)
+                        buf.appendSlice(curText, 0, sOff)
+                        buf.appendStr(replText)
+                        buf.appendSlice(curText, realEnd, bytes.strLen(curText))
+                        curText = buf.toString()
+                    }
+                }
+            }
+            i = i + 1
+        }
+        nh := fnvHashStr(curText)
+        if nh != doc.textHash || curText != doc.text {
+            if !doc.hasTextArena {
+                doc.textArena = mem.createArena(65536)
+                doc.hasTextArena = true
+            }
+            // Snapshot curText on scratch before resetting doc.textArena so range slices stay valid
+            scratchText := arena_util.arenaDupStr(scratch, curText)
+            doc.textArena.reset()
+            doc.text = arena_util.arenaDupStr(&doc.textArena, scratchText)
+            doc.textHash = nh
+        }
+        doc.version = version
+        doc
+    }
+
+    func closeDoc(v: *Vfs, uri: string) {
+        found := v.findByUri(uri)
+        if found == null {
+            return
+        }
+        let doc: *VfsDoc = found
+        doc.isOpen = false
+        if doc.hasTextArena {
+            doc.textArena.destroy()
+            doc.hasTextArena = false
+        }
+        res := io.readFile(doc.path)
+        if res.ok {
+            doc.text = arena_util.arenaDupStr(v.arena, res.text)
+        } else {
+            doc.text = ""
+        }
+    }
+
+    func readText(v: *Vfs, path: string) ?string {
+        openDoc := v.findByPath(path)
+        if openDoc != null {
+            let doc: *VfsDoc = openDoc
+            return doc.text
+        }
+        if bytes.strLen(v.workspaceRoot) > 0 {
+            if !os.isPathWithinRoot(v.workspaceRoot, path) {
+                return null
+            }
+        }
+        res := io.readFile(path)
+        if !res.ok {
+            return null
+        }
+        res.text
+    }
+
+    func collectWorkspaceFiles(v: *Vfs, scratch: *mem.Arena) *arena_util.ArenaList {
+        out := arena_util.newArenaList(scratch, 32)
+        if bytes.strLen(v.workspaceRoot) > 0 && os.isDir(v.workspaceRoot) {
+            v.scanDirRec(scratch, v.workspaceRoot, out, 0)
+        }
+        out
+    }
+}

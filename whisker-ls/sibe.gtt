@@ -1,0 +1,13 @@
+@app
+name: whisker-ls
+description: Sibe Language Server
+version: 0.1.0
+syntax: 2026
+entry: src/main.sib
+authors: Aaron
+license: MIT
+homepage: https://github.com/sibe-lang/whisker-ls
+
+@release
+opt: 3
+lto: true

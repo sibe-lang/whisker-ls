@@ -1,0 +1,2551 @@
+import {
+    std/bytes
+    std/json
+    std/mem
+    std/os
+    support/arena_util
+    syntax/lexer
+    syntax/parser
+    support/vfs
+    analysis/ws_index
+}
+
+pub {
+    const OWN_OWNED: i32 = 0
+    const OWN_MOVED: i32 = 1
+    const OWN_BORROWED: i32 = 2
+    const OWN_BORROWED_MUT: i32 = 3
+
+    struct LocalSym {
+        pub name: string,
+        pub kind: i32,
+        pub typeStr: string,
+        pub isMut: bool,
+        pub isOpt: bool,
+        pub isNonNull: bool,
+        pub ownState: i32,
+        pub aliasTarget: ?*LocalSym,
+        pub aliasTargets: ?*arena_util.ArenaList,
+        pub scopeDepth: usize,
+        pub defStart: usize,
+        pub defEnd: usize,
+        pub doc: string
+    }
+
+    struct SymOcc {
+        pub start: usize,
+        pub end: usize,
+        pub kind: i32,
+        pub name: string,
+        pub ownerType: string,
+        pub typeStr: string,
+        pub sig: string,
+        pub doc: string,
+        pub ownLabel: string,
+        pub isDecl: bool,
+        pub isMut: bool,
+        pub isOpt: bool,
+        pub isBorrowed: bool,
+        pub isMoved: bool,
+        pub isStd: bool,
+        pub defUri: string,
+        pub defStart: usize,
+        pub defEnd: usize
+    }
+
+    struct InlayItem {
+        pub offset: usize,
+        pub label: string,
+        pub hintKind: i32
+    }
+
+    struct ScopeSnapshot {
+        pub sym: *LocalSym,
+        pub typeStr: string,
+        pub isMut: bool,
+        pub isOpt: bool,
+        pub defStart: usize,
+        pub defEnd: usize,
+        pub cursorMin: usize
+    }
+
+    struct AnalysisResult {
+        pub uri: string,
+        pub text: string,
+        pub pkgName: string,
+        pub prog: *parser.Program,
+        pub diags: *arena_util.ArenaList,
+        pub occs: *arena_util.ArenaList,
+        pub inlays: *arena_util.ArenaList,
+        pub scopeSnaps: *arena_util.ArenaList,
+        pub importedPkgs: *arena_util.ArenaList
+    }
+}
+
+func extractFuncRetStr(fnTy: string) string {
+    if !bytes.strStartsWith(fnTy, "func(") {
+        return "unknown"
+    }
+    n := bytes.strLen(fnTy)
+    let depth: i32 = 0
+    let i: usize = 4
+    while i < n {
+        ch := bytes.strByteAt(fnTy, i)
+        if ch == '(' { depth = depth + 1 }
+        else if ch == ')' {
+            depth = depth - 1
+            if depth == 0 {
+                if i + 2 <= n && bytes.strByteAt(fnTy, i + 1) == ' ' {
+                    return bytes.strSlice(fnTy, i + 2, n)
+                }
+                return "void"
+            }
+        }
+        i = i + 1
+    }
+    "unknown"
+}
+
+func isPrimitiveTypeName(name: string) bool {
+    name == "void" || name == "bool" || name == "string" || name == "null" ||
+    name == "i8" || name == "i16" || name == "i32" || name == "i64" || name == "i128" || name == "isize" ||
+    name == "u8" || name == "u16" || name == "u32" || name == "u64" || name == "u128" || name == "usize" ||
+    name == "f32" || name == "f64"
+}
+
+func isNumericType(t: string) bool {
+    t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "i128" || t == "isize" ||
+    t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" || t == "usize" ||
+    t == "f32" || t == "f64" || t == "int" || t == "float"
+}
+
+func isOptionalTypeStr(t: string) bool {
+    bytes.strStartsWith(t, "?")
+}
+
+func unwrapOptionalStr(t: string) string {
+    if bytes.strStartsWith(t, "?") {
+        return bytes.strSlice(t, 1, bytes.strLen(t))
+    }
+    t
+}
+
+func unwrapPointerStr(t: string) string {
+    if bytes.strStartsWith(t, "*") {
+        return bytes.strSlice(t, 1, bytes.strLen(t))
+    }
+    t
+}
+
+func stripQualPkg(t: string) string {
+    dot := bytes.strIndexOfByte(t, '.')
+    if dot >= 0 {
+        return bytes.strSlice(t, usize(dot + 1), bytes.strLen(t))
+    }
+    t
+}
+
+func extractQualPkg(t: string) string {
+    dot := bytes.strIndexOfByte(t, '.')
+    if dot >= 0 {
+        return bytes.strSlice(t, 0, usize(dot))
+    }
+    ""
+}
+
+func isCopyTypeStr(t: string) bool {
+    if bytes.strStartsWith(t, "?") {
+        return isCopyTypeStr(unwrapOptionalStr(t))
+    }
+    if bytes.strStartsWith(t, "*") {
+        return true
+    }
+    if bytes.strStartsWith(t, "[") {
+        return false
+    }
+    isPrimitiveTypeName(t) || t == "int" || t == "float" || t == "unknown" || t == "never"
+}
+
+func stripArrayLen(t: string) string {
+    semi := bytes.strIndexOfByte(t, ';')
+    if semi < 0 || !bytes.strEndsWith(t, "]") {
+        return ""
+    }
+    let idx: usize = usize(semi + 1)
+    let tlen: usize = bytes.strLen(t) - 1
+    while idx < tlen && bytes.strByteAt(t, idx) == u8(32) {
+        idx = idx + 1
+    }
+    bytes.strSlice(t, idx, tlen)
+}
+
+func stripArrayElem(t: string) string {
+    semi := bytes.strIndexOfByte(t, ';')
+    if semi <= 1 {
+        return "unknown"
+    }
+    let tlen: usize = usize(semi)
+    while tlen > 1 && bytes.strByteAt(t, tlen - 1) == u8(32) {
+        tlen = tlen - 1
+    }
+    bytes.strSlice(t, 1, tlen)
+}
+
+func isConcreteIntType(t: string) bool {
+    t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "i128" || t == "isize" ||
+    t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" || t == "usize"
+}
+
+func typesCompat(target: string, val: string) bool {
+    if target == "unknown" || val == "unknown" || val == "never" {
+        return true
+    }
+    if target == val {
+        return true
+    }
+    if val == "int" && isNumericType(target) && target != "f32" && target != "f64" {
+        return true
+    }
+    if val == "float" && (target == "f32" || target == "f64") {
+        return true
+    }
+    if isOptionalTypeStr(target) {
+        if val == "null" {
+            return true
+        }
+        return typesCompat(unwrapOptionalStr(target), unwrapOptionalStr(val))
+    }
+    if bytes.strStartsWith(target, "*") && bytes.strStartsWith(val, "*") {
+        return typesCompat(unwrapPointerStr(target), unwrapPointerStr(val))
+    }
+    if bytes.strStartsWith(target, "[") && bytes.strStartsWith(val, "[") {
+        tLen := stripArrayLen(target)
+        vLen := stripArrayLen(val)
+        if bytes.strLen(tLen) > 0 && tLen == vLen {
+            return typesCompat(stripArrayElem(target), stripArrayElem(val))
+        }
+        return false
+    }
+    // Nominal / module-qualified match (e.g. "list.StrList" vs "StrList")
+    if !isOptionalTypeStr(val) && !bytes.strStartsWith(target, "*") && !bytes.strStartsWith(val, "*") && !bytes.strStartsWith(target, "[") && !bytes.strStartsWith(val, "[") {
+        tBase := stripQualPkg(target)
+        vBase := stripQualPkg(val)
+        if tBase == vBase {
+            tPkg := extractQualPkg(target)
+            vPkg := extractQualPkg(val)
+            if tPkg == vPkg || bytes.strLen(tPkg) == 0 || bytes.strLen(vPkg) == 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+func ownStateLabel(st: i32) string {
+    if st == OWN_MOVED { return "moved" }
+    if st == OWN_BORROWED { return "borrowed (shared)" }
+    if st == OWN_BORROWED_MUT { return "borrowed (mutable)" }
+    "owned"
+}
+
+struct Analyzer {
+    arena: *mem.Arena,
+    wsIdx: *ws_index.WorkspaceIndex,
+    uri: string,
+    pkgName: string,
+    prog: *parser.Program,
+    diags: *arena_util.ArenaList,
+    occs: *arena_util.ArenaList,
+    inlays: *arena_util.ArenaList,
+    scopeSnaps: *arena_util.ArenaList,
+    importedPkgs: *arena_util.ArenaList,
+    locals: *arena_util.ArenaList,
+    nonNullFields: *arena_util.ArenaList,
+    scopeDepth: usize,
+    fnScopeDepth: usize,
+    loopDepths: *arena_util.ArenaList,
+    curFnRet: string
+}
+
+impl Analyzer {
+    func addDiag(an: *Analyzer, start: usize, end: usize, sev: i32, code: string, msg: string) {
+        d := arena_util.arenaAllocRaw(an.arena, sizeof(lexer.DiagItem)) as *lexer.DiagItem
+        d.start = start
+        d.end = if end > start : end ?: start + 1
+        d.severity = sev
+        d.code = code
+        d.message = msg
+        an.diags.push(d as *u8)
+    }
+
+    func warnTrailingSemi(an: *Analyzer, hasSemi: bool, semiStart: usize, semiEnd: usize) {
+        if !hasSemi {
+            return
+        }
+        an.addDiag(semiStart, semiEnd, lexer.SEV_WARNING, "W0002", "unnecessary trailing semicolon; remove the trailing ';'")
+    }
+
+    func pushOcc(an: *Analyzer, start: usize, end: usize, kind: i32, name: string, ownerType: string, typeStr: string, sig: string, doc: string, ownLabel: string, isDecl: bool, isMut: bool, isOpt: bool, isBorrowed: bool, isMoved: bool, isStd: bool, defUri: string, defStart: usize, defEnd: usize) {
+        if end <= start {
+            return
+        }
+        o := arena_util.arenaAllocRaw(an.arena, sizeof(SymOcc)) as *SymOcc
+        o.start = start
+        o.end = end
+        o.kind = kind
+        o.name = name
+        o.ownerType = ownerType
+        o.typeStr = typeStr
+        o.sig = sig
+        o.doc = doc
+        o.ownLabel = ownLabel
+        o.isDecl = isDecl
+        o.isMut = isMut
+        o.isOpt = isOpt
+        o.isBorrowed = isBorrowed
+        o.isMoved = isMoved
+        o.isStd = isStd
+        o.defUri = defUri
+        o.defStart = defStart
+        o.defEnd = defEnd
+        an.occs.push(o as *u8)
+    }
+
+    func pushInlay(an: *Analyzer, off: usize, label: string, hintKind: i32) {
+        ih := arena_util.arenaAllocRaw(an.arena, sizeof(InlayItem)) as *InlayItem
+        ih.offset = off
+        ih.label = label
+        ih.hintKind = hintKind
+        an.inlays.push(ih as *u8)
+    }
+
+    func enterScope(an: *Analyzer) {
+        an.scopeDepth = an.scopeDepth + 1
+    }
+
+    func exitScope(an: *Analyzer) {
+        // Pop locals from exiting scope
+        let n: usize = an.locals.len()
+        while n > 0 {
+            ls := an.locals.get(n - 1) as *LocalSym
+            if ls.scopeDepth < an.scopeDepth {
+                break
+            }
+            n = n - 1
+        }
+        // Reset borrowed states when leaving inner scopes
+        let i: usize = 0
+        while i < n {
+            ls := an.locals.get(i) as *LocalSym
+            if ls.ownState == OWN_BORROWED || ls.ownState == OWN_BORROWED_MUT {
+                ls.ownState = OWN_OWNED
+            }
+            i = i + 1
+        }
+        // Truncate arena list logically by setting len via new list copy? Simpler: store active count?
+        // Actually we can keep locals only up to n by popping or storing active flag; let's add pop!
+        // Since ArenaList doesn't expose pop, we can mark scopeDepth = 999999 on exited locals!
+        let k: usize = n
+        total := an.locals.len()
+        while k < total {
+            ls := an.locals.get(k) as *LocalSym
+            ls.scopeDepth = 999999
+            k = k + 1
+        }
+        if an.scopeDepth > 0 {
+            an.scopeDepth = an.scopeDepth - 1
+        }
+    }
+
+    func defLocal(an: *Analyzer, name: string, kind: i32, typeStr: string, isMut: bool, defStart: usize, defEnd: usize, doc: string) *LocalSym {
+        ls := arena_util.arenaAllocRaw(an.arena, sizeof(LocalSym)) as *LocalSym
+        ls.name = name
+        ls.kind = kind
+        ls.typeStr = typeStr
+        ls.isMut = isMut
+        ls.isOpt = isOptionalTypeStr(typeStr)
+        ls.isNonNull = false
+        ls.ownState = OWN_OWNED
+        ls.aliasTarget = null
+        ls.aliasTargets = null
+        ls.scopeDepth = an.scopeDepth
+        ls.defStart = defStart
+        ls.defEnd = defEnd
+        ls.doc = doc
+        an.locals.push(ls as *u8)
+
+        sn := arena_util.arenaAllocRaw(an.arena, sizeof(ScopeSnapshot)) as *ScopeSnapshot
+        sn.sym = ls
+        sn.typeStr = typeStr
+        sn.isMut = isMut
+        sn.isOpt = ls.isOpt
+        sn.defStart = defStart
+        sn.defEnd = defEnd
+        sn.cursorMin = defStart
+        an.scopeSnaps.push(sn as *u8)
+        ls
+    }
+
+    func resolveLocal(an: *Analyzer, name: string) ?*LocalSym {
+        let i: isize = isize(an.locals.len()) - 1
+        while i >= 0 {
+            ls := an.locals.get(usize(i)) as *LocalSym
+            if ls.scopeDepth <= an.scopeDepth && ls.name == name {
+                return ls
+            }
+            i = i - 1
+        }
+        null
+    }
+
+    func isImportedPkg(an: *Analyzer, pkg: string) bool {
+        n := an.importedPkgs.len()
+        let i: usize = 0
+        while i < n {
+            imp := an.importedPkgs.get(i) as *parser.ImportNode
+            if imp.qualifier == pkg {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    func findLocalDeclSym(an: *Analyzer, kind: i32, owner: string, name: string) ?*ws_index.WsSymbol {
+        mOpt := an.wsIdx.findModuleByUri(an.uri)
+        if mOpt != null {
+            let m: *ws_index.ModuleEntry = mOpt
+            n := m.symbols.len()
+            let i: usize = 0
+            while i < n {
+                s := m.symbols.get(i) as *ws_index.WsSymbol
+                if s.name == name && (kind == 0 || s.kind == kind) && (bytes.strLen(owner) == 0 || s.ownerType == owner) {
+                    return s
+                }
+                i = i + 1
+            }
+        }
+        null
+    }
+
+    func findTypeMember(an: *Analyzer, typeName: string, memberName: string) ?*ws_index.WsSymbol {
+        cleanTy := unwrapOptionalStr(unwrapPointerStr(typeName))
+        pkg := extractQualPkg(cleanTy)
+        baseTy := stripQualPkg(cleanTy)
+        if bytes.strLen(pkg) > 0 {
+            s := an.wsIdx.findSymbolInPkg(pkg, baseTy, memberName)
+            if s != null { return s }
+        }
+        // Check local file first
+        ls := an.findLocalDeclSym(0, baseTy, memberName)
+        if ls != null { return ls }
+        // Check imported packages
+        n := an.importedPkgs.len()
+        let i: usize = 0
+        while i < n {
+            imp := an.importedPkgs.get(i) as *parser.ImportNode
+            s := an.wsIdx.findSymbolInPkg(imp.qualifier, baseTy, memberName)
+            if s != null { return s }
+            i = i + 1
+        }
+        null
+    }
+
+    func findTypeDecl(an: *Analyzer, typeName: string) ?*ws_index.WsSymbol {
+        cleanTy := unwrapOptionalStr(unwrapPointerStr(typeName))
+        pkg := extractQualPkg(cleanTy)
+        baseTy := stripQualPkg(cleanTy)
+        if bytes.strLen(pkg) > 0 {
+            return an.wsIdx.findSymbolInPkg(pkg, "", baseTy)
+        }
+        ls := an.findLocalDeclSym(0, "", baseTy)
+        if ls != null { return ls }
+        null
+    }
+
+    func checkTypeExists(an: *Analyzer, tn: ?*parser.TypeNode) string {
+        if tn == null {
+            return "void"
+        }
+        let t: *parser.TypeNode = tn
+        if t.kind == parser.TY_OPTIONAL {
+            inner := an.checkTypeExists(t.elem)
+            return arena_util.arenaConcat(an.arena, "?", inner)
+        }
+        if t.kind == parser.TY_POINTER {
+            inner := an.checkTypeExists(t.elem)
+            return arena_util.arenaConcat(an.arena, "*", inner)
+        }
+        if t.kind == parser.TY_ARRAY {
+            inner := an.checkTypeExists(t.elem)
+            buf := arena_util.newArenaBuf(an.arena, 32)
+            buf.push('[')
+            buf.appendStr(inner)
+            buf.appendStr("; ")
+            if t.arrSize >= 0 { buf.appendU64(u64(t.arrSize)) }
+            else { buf.push('0') }
+            buf.push(']')
+            return buf.toString()
+        }
+        if t.kind == parser.TY_FUNC {
+            buf := arena_util.newArenaBuf(an.arena, 48)
+            buf.appendStr("func(")
+            if t.args != null {
+                ps := t.args as *arena_util.ArenaList
+                let pi: usize = 0
+                while pi < ps.len() {
+                    if pi > 0 { buf.appendStr(", ") }
+                    buf.appendStr(an.checkTypeExists(ps.get(pi) as *parser.TypeNode))
+                    pi = pi + 1
+                }
+            }
+            buf.push(')')
+            if t.elem != null {
+                rt := an.checkTypeExists(t.elem)
+                if rt != "void" {
+                    buf.push(' ')
+                    buf.appendStr(rt)
+                }
+            }
+            return buf.toString()
+        }
+        if bytes.strLen(t.pkg) > 0 {
+            s := an.wsIdx.findSymbolInPkg(t.pkg, "", t.name)
+            if s == null && an.isImportedPkg(t.pkg) {
+                an.addDiag(t.start, t.end, lexer.SEV_ERROR, "E0201", arena_util.arenaConcat(an.arena, "unknown type ", t.name))
+            } else if s != null {
+                let sym: *ws_index.WsSymbol = s
+                an.pushOcc(t.start, t.end, sym.kind, sym.name, "", sym.typeStr, sym.sig, sym.doc, "", false, false, false, false, false, sym.isStd, sym.uri, sym.nameStart, sym.nameEnd)
+            }
+            return arena_util.arenaConcat(an.arena, t.pkg, arena_util.arenaConcat(an.arena, ".", t.name))
+        }
+        if isPrimitiveTypeName(t.name) {
+            return t.name
+        }
+        ls := an.findLocalDeclSym(0, "", t.name)
+        if ls != null {
+            let sym: *ws_index.WsSymbol = ls
+            an.pushOcc(t.start, t.end, sym.kind, sym.name, "", sym.typeStr, sym.sig, sym.doc, "", false, false, false, false, false, sym.isStd, sym.uri, sym.nameStart, sym.nameEnd)
+            return t.name
+        }
+        an.addDiag(t.start, t.end, lexer.SEV_ERROR, "E0201", arena_util.arenaConcat(an.arena, "unknown type ", t.name))
+        t.name
+    }
+
+    func checkUseLocal(an: *Analyzer, ls: *LocalSym, start: usize, end: usize, moveIfNonCopy: bool) {
+        if ls.ownState == OWN_MOVED {
+            an.addDiag(start, end, lexer.SEV_ERROR, "E0602", arena_util.arenaConcat(an.arena, "use of moved value ", ls.name))
+            return
+        }
+        if moveIfNonCopy && !isCopyTypeStr(ls.typeStr) {
+            if ls.ownState == OWN_BORROWED || ls.ownState == OWN_BORROWED_MUT {
+                an.addDiag(start, end, lexer.SEV_ERROR, "E0602", arena_util.arenaConcat(an.arena, "cannot move borrowed value ", ls.name))
+                return
+            }
+            if an.loopDepths.len() > 0 {
+                let outerDepth: usize = an.loopDepths.get(an.loopDepths.len() - 1) as usize
+                if ls.scopeDepth <= outerDepth {
+                    an.addDiag(start, end, lexer.SEV_ERROR, "E0602", arena_util.arenaConcat(an.arena, "cannot move variable declared outside loop: ", ls.name))
+                    return
+                }
+            }
+            ls.ownState = OWN_MOVED
+        }
+    }
+
+    func collectExprAliases(an: *Analyzer, e: ?*parser.ExprNode, out: *arena_util.ArenaList) {
+        if e == null {
+            return
+        }
+        let ex: *parser.ExprNode = e
+        if ex.kind == parser.EXPR_PREFIX && ex.op == "&" && ex.right != null {
+            let r: *parser.ExprNode = ex.right
+            let rootName: string = ""
+            if r.kind == parser.EXPR_IDENT {
+                rootName = r.text
+            } else if r.kind == parser.EXPR_FIELD && r.left != null {
+                let obj: *parser.ExprNode = r.left
+                if obj.kind == parser.EXPR_IDENT {
+                    rootName = obj.text
+                }
+            }
+            if bytes.strLen(rootName) > 0 {
+                lsOpt := an.resolveLocal(rootName)
+                if lsOpt != null {
+                    out.push(lsOpt as *u8)
+                }
+            }
+        } else if ex.kind == parser.EXPR_IDENT {
+            lsOpt := an.resolveLocal(ex.text)
+            if lsOpt != null {
+                let ls: *LocalSym = lsOpt
+                if ls.aliasTargets != null {
+                    let al: *arena_util.ArenaList = ls.aliasTargets
+                    let i: usize = 0
+                    while i < al.len() {
+                        out.push(al.get(i))
+                        i = i + 1
+                    }
+                } else if ls.aliasTarget != null {
+                    out.push(ls.aliasTarget as *u8)
+                }
+            }
+        } else if ex.kind == parser.EXPR_IF {
+            an.collectExprAliases(ex.left, out)
+            an.collectExprAliases(ex.right, out)
+        } else if ex.kind == parser.EXPR_MATCH && ex.args != null {
+            let arms: *arena_util.ArenaList = ex.args
+            let i: usize = 0
+            while i < arms.len() {
+                arm := arms.get(i) as *parser.MatchArmNode
+                if arm.body != null {
+                    let bs: *parser.StmtNode = arm.body
+                    if bs.kind == parser.STMT_EXPR {
+                        an.collectExprAliases(bs.expr, out)
+                    } else if bs.kind == parser.STMT_BLOCK && bs.stmts != null {
+                        let stmts: *arena_util.ArenaList = bs.stmts
+                        if stmts.len() > 0 {
+                            last := stmts.get(stmts.len() - 1) as *parser.StmtNode
+                            if last.kind == parser.STMT_EXPR {
+                                an.collectExprAliases(last.expr, out)
+                            }
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    func checkExprEscapeAtDepth(an: *Analyzer, e: ?*parser.ExprNode, minDepth: usize, tokStart: usize, tokEnd: usize) {
+        if e == null {
+            return
+        }
+        let ex: *parser.ExprNode = e
+        if ex.kind == parser.EXPR_PREFIX && ex.op == "&" && ex.right != null {
+            let r: *parser.ExprNode = ex.right
+            let rootName: string = ""
+            if r.kind == parser.EXPR_IDENT {
+                rootName = r.text
+            } else if r.kind == parser.EXPR_FIELD && r.left != null {
+                let obj: *parser.ExprNode = r.left
+                if obj.kind == parser.EXPR_IDENT {
+                    rootName = obj.text
+                }
+            }
+            if bytes.strLen(rootName) > 0 {
+                lsOpt := an.resolveLocal(rootName)
+                if lsOpt != null {
+                    let ls: *LocalSym = lsOpt
+                    if ls.kind != ws_index.SYM_PARAM && ls.scopeDepth != 999999 && ls.scopeDepth >= minDepth {
+                        an.addDiag(tokStart, tokEnd, lexer.SEV_ERROR, "E0605", arena_util.arenaConcat(an.arena, "cannot return reference to local variable ", ls.name))
+                    }
+                }
+            }
+        } else if ex.kind == parser.EXPR_IDENT {
+            lsOpt := an.resolveLocal(ex.text)
+            if lsOpt != null {
+                let ls: *LocalSym = lsOpt
+                if ls.aliasTargets != null {
+                    let al: *arena_util.ArenaList = ls.aliasTargets
+                    let i: usize = 0
+                    while i < al.len() {
+                        target := al.get(i) as *LocalSym
+                        if target.kind != ws_index.SYM_PARAM && target.scopeDepth != 999999 && target.scopeDepth >= minDepth {
+                            an.addDiag(tokStart, tokEnd, lexer.SEV_ERROR, "E0605", arena_util.arenaConcat(an.arena, "cannot return pointer escaping local ", target.name))
+                            break
+                        }
+                        i = i + 1
+                    }
+                } else if ls.aliasTarget != null {
+                    let target: *LocalSym = ls.aliasTarget
+                    if target.kind != ws_index.SYM_PARAM && target.scopeDepth != 999999 && target.scopeDepth >= minDepth {
+                        an.addDiag(tokStart, tokEnd, lexer.SEV_ERROR, "E0605", arena_util.arenaConcat(an.arena, "cannot return pointer escaping local ", target.name))
+                    }
+                }
+            }
+        } else if ex.kind == parser.EXPR_IF {
+            an.checkExprEscapeAtDepth(ex.left, minDepth, tokStart, tokEnd)
+            an.checkExprEscapeAtDepth(ex.right, minDepth, tokStart, tokEnd)
+        } else if ex.kind == parser.EXPR_MATCH && ex.args != null {
+            let arms: *arena_util.ArenaList = ex.args
+            let i: usize = 0
+            while i < arms.len() {
+                arm := arms.get(i) as *parser.MatchArmNode
+                if arm.body != null {
+                    let bs: *parser.StmtNode = arm.body
+                    if bs.kind == parser.STMT_EXPR {
+                        an.checkExprEscapeAtDepth(bs.expr, minDepth, tokStart, tokEnd)
+                    } else if bs.kind == parser.STMT_BLOCK && bs.stmts != null {
+                        let stmts: *arena_util.ArenaList = bs.stmts
+                        if stmts.len() > 0 {
+                            last := stmts.get(stmts.len() - 1) as *parser.StmtNode
+                            if last.kind == parser.STMT_EXPR {
+                                an.checkExprEscapeAtDepth(last.expr, minDepth, tokStart, tokEnd)
+                            }
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    func checkReturnEscape(an: *Analyzer, e: ?*parser.ExprNode, tokStart: usize, tokEnd: usize) {
+        an.checkExprEscapeAtDepth(e, an.fnScopeDepth, tokStart, tokEnd)
+    }
+
+    func analyzeExpr(an: *Analyzer, e: ?*parser.ExprNode, moveVal: bool) string {
+        if e == null {
+            return "unknown"
+        }
+        let ex: *parser.ExprNode = e
+        if ex.kind == parser.EXPR_INT { return "int" }
+        if ex.kind == parser.EXPR_FLOAT { return "float" }
+        if ex.kind == parser.EXPR_STRING { return "string" }
+        if ex.kind == parser.EXPR_CHAR { return "u8" }
+        if ex.kind == parser.EXPR_BOOL { return "bool" }
+        if ex.kind == parser.EXPR_NULL { return "null" }
+
+        if ex.kind == parser.EXPR_IDENT {
+            if ex.text == "_" {
+                return "unknown"
+            }
+            lsOpt := an.resolveLocal(ex.text)
+            if lsOpt != null {
+                let ls: *LocalSym = lsOpt
+                an.checkUseLocal(ls, ex.start, ex.end, moveVal)
+                let effTy: string = ls.typeStr
+                if ls.isOpt && ls.isNonNull {
+                    effTy = unwrapOptionalStr(ls.typeStr)
+                }
+                sig := arena_util.arenaConcat(an.arena, if ls.isMut : "let " ?: "const ", arena_util.arenaConcat(an.arena, ls.name, arena_util.arenaConcat(an.arena, ": ", effTy)))
+                an.pushOcc(ex.start, ex.end, ls.kind, ls.name, "", effTy, sig, ls.doc, ownStateLabel(ls.ownState), false, ls.isMut, isOptionalTypeStr(effTy), ls.ownState == OWN_BORROWED || ls.ownState == OWN_BORROWED_MUT, ls.ownState == OWN_MOVED, false, an.uri, ls.defStart, ls.defEnd)
+                return effTy
+            }
+            // Check file-level symbol or imported package
+            if an.isImportedPkg(ex.text) {
+                modOpt := an.wsIdx.findModuleByPkg(ex.text)
+                modUri := if modOpt != null : modOpt.uri ?: ""
+                modStd := if modOpt != null : modOpt.isStd ?: false
+                an.pushOcc(ex.start, ex.end, ws_index.SYM_MODULE, ex.text, "", ex.text, arena_util.arenaConcat(an.arena, "import ", ex.text), "Imported Sibe module", "", false, false, false, false, false, modStd, modUri, 0, 0)
+                return arena_util.arenaConcat(an.arena, "pkg:", ex.text)
+            }
+            wsOpt := an.findLocalDeclSym(0, "", ex.text)
+            if wsOpt != null {
+                let s: *ws_index.WsSymbol = wsOpt
+                an.pushOcc(ex.start, ex.end, s.kind, s.name, "", s.typeStr, s.sig, s.doc, "", false, s.isMut, isOptionalTypeStr(s.typeStr), false, false, s.isStd, s.uri, s.nameStart, s.nameEnd)
+                return s.typeStr
+            }
+            an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0107", arena_util.arenaConcat(an.arena, "undefined identifier ", ex.text))
+            return "unknown"
+        }
+
+        if ex.kind == parser.EXPR_PREFIX {
+            if ex.op == "&" && ex.right != null {
+                let r: *parser.ExprNode = ex.right
+                if r.kind == parser.EXPR_IDENT {
+                    lsOpt := an.resolveLocal(r.text)
+                    if lsOpt != null {
+                        let ls: *LocalSym = lsOpt
+                        if ls.ownState == OWN_MOVED {
+                            an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0603", arena_util.arenaConcat(an.arena, "borrow of moved value ", ls.name))
+                        } else if ls.isMut {
+                            ls.isNonNull = false
+                            an.clearNonNullFieldsFor(ls.name)
+                            if ls.ownState == OWN_BORROWED || ls.ownState == OWN_BORROWED_MUT {
+                                an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0604", arena_util.arenaConcat(an.arena, "cannot borrow as mutable while already borrowed: ", ls.name))
+                            } else {
+                                ls.ownState = OWN_BORROWED_MUT
+                            }
+                        } else {
+                            if ls.ownState == OWN_BORROWED_MUT {
+                                an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0604", arena_util.arenaConcat(an.arena, "cannot borrow as immutable while mutably borrowed: ", ls.name))
+                            } else {
+                                ls.ownState = OWN_BORROWED
+                            }
+                        }
+                        an.pushOcc(r.start, r.end, ls.kind, ls.name, "", ls.typeStr, arena_util.arenaConcat(an.arena, ls.name, arena_util.arenaConcat(an.arena, ": ", ls.typeStr)), ls.doc, ownStateLabel(ls.ownState), false, ls.isMut, ls.isOpt, true, ls.ownState == OWN_MOVED, false, an.uri, ls.defStart, ls.defEnd)
+                        return arena_util.arenaConcat(an.arena, "*", ls.typeStr)
+                    }
+                }
+                rt := an.analyzeExpr(ex.right, false)
+                return arena_util.arenaConcat(an.arena, "*", rt)
+            }
+            if ex.op == "*" {
+                rt := an.analyzeExpr(ex.right, false)
+                if isOptionalTypeStr(rt) || rt == "null" {
+                    an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0301", "cannot dereference nullable value without null check")
+                    return "unknown"
+                }
+                if bytes.strStartsWith(rt, "*") {
+                    return unwrapPointerStr(rt)
+                }
+                if rt != "unknown" {
+                    an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0207", "cannot dereference non-pointer type")
+                }
+                return "unknown"
+            }
+            rt := an.analyzeExpr(ex.right, false)
+            return rt
+        }
+
+        if ex.kind == parser.EXPR_INFIX {
+            lt := an.analyzeExpr(ex.left, false)
+            let rt: string = "unknown"
+            if ex.op == "&&" || ex.op == "||" {
+                preNull := an.snapNullLocals()
+                preFields := an.cloneFieldList(an.nonNullFields)
+                an.applyNullCond(ex.left, ex.op == "&&")
+                rt = an.analyzeExpr(ex.right, false)
+                // Keep any invalidations that occurred, while dropping short-circuit-only narrowings
+                endNull := an.snapNullLocals()
+                an.joinNullLocals(preNull, endNull, preNull)
+                an.nonNullFields = an.intersectFieldLists(preFields, an.nonNullFields)
+            } else {
+                rt = an.analyzeExpr(ex.right, false)
+            }
+            if ex.op == "==" || ex.op == "!=" || ex.op == "<" || ex.op == ">" || ex.op == "<=" || ex.op == ">=" || ex.op == "&&" || ex.op == "||" {
+                return "bool"
+            }
+            if lt != "int" && lt != "float" && lt != "unknown" {
+                return lt
+            }
+            if rt != "int" && rt != "float" && rt != "unknown" {
+                return rt
+            }
+            return lt
+        }
+
+        if ex.kind == parser.EXPR_RANGE {
+            an.analyzeExpr(ex.left, false)
+            an.analyzeExpr(ex.right, false)
+            return "range<i32>"
+        }
+
+        if ex.kind == parser.EXPR_CAST {
+            lt := an.analyzeExpr(ex.left, false)
+            dst := an.checkTypeExists(ex.ty)
+            if isOptionalTypeStr(lt) || lt == "null" {
+                an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0301", arena_util.arenaConcat(an.arena, "cannot cast nullable type ", lt))
+            }
+            return dst
+        }
+
+        if ex.kind == parser.EXPR_SIZEOF {
+            an.checkTypeExists(ex.ty)
+            return "usize"
+        }
+
+        if ex.kind == parser.EXPR_PANIC {
+            if ex.args != null {
+                let args: *arena_util.ArenaList = ex.args
+                let i: usize = 0
+                while i < args.len() {
+                    an.analyzeExpr(args.get(i) as *parser.ExprNode, false)
+                    i = i + 1
+                }
+            }
+            return "never"
+        }
+
+        if ex.kind == parser.EXPR_FIELD {
+            if ex.left == null {
+                return "unknown"
+            }
+            let obj: *parser.ExprNode = ex.left
+            objTy := an.analyzeExpr(obj, false)
+            if bytes.strStartsWith(objTy, "pkg:") {
+                pkg := bytes.strSlice(objTy, 4, bytes.strLen(objTy))
+                if bytes.strLen(ex.text) == 0 {
+                    return "unknown"
+                }
+                sOpt := an.wsIdx.findSymbolInPkg(pkg, "", ex.text)
+                if sOpt != null {
+                    let s: *ws_index.WsSymbol = sOpt
+                    an.pushOcc(ex.nameStart, ex.nameEnd, s.kind, s.name, "", s.typeStr, s.sig, s.doc, "", false, s.isMut, isOptionalTypeStr(s.typeStr), false, false, s.isStd, s.uri, s.nameStart, s.nameEnd)
+                    return s.typeStr
+                }
+                return "unknown"
+            }
+            if isOptionalTypeStr(objTy) || objTy == "null" {
+                an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0301", arena_util.arenaConcat(an.arena, "cannot access member on nullable type ", objTy))
+                return "unknown"
+            }
+            if bytes.strLen(ex.text) == 0 {
+                return "unknown"
+            }
+            memOpt := an.findTypeMember(objTy, ex.text)
+            if memOpt != null {
+                let m: *ws_index.WsSymbol = memOpt
+                let effMemTy: string = m.typeStr
+                if isOptionalTypeStr(effMemTy) && obj.kind == parser.EXPR_IDENT && an.hasNonNullField(obj.text, ex.text) {
+                    effMemTy = unwrapOptionalStr(effMemTy)
+                }
+                an.pushOcc(ex.nameStart, ex.nameEnd, m.kind, m.name, m.ownerType, effMemTy, m.sig, m.doc, "", false, m.isMut, isOptionalTypeStr(effMemTy), false, false, m.isStd, m.uri, m.nameStart, m.nameEnd)
+                return effMemTy
+            }
+            return "unknown"
+        }
+
+        if ex.kind == parser.EXPR_CALL {
+            let retTy: string = "unknown"
+            let calleeParams: ?*arena_util.ArenaList = null
+            let isMethodCall: bool = false
+            if ex.left != null {
+                let cal: *parser.ExprNode = ex.left
+                if cal.kind == parser.EXPR_IDENT {
+                    nm := cal.text
+                    if nm == "print" || nm == "println" || nm == "eprint" || nm == "eprintln" {
+                        an.pushOcc(cal.start, cal.end, ws_index.SYM_FUNC, nm, "", "void", arena_util.arenaConcat(an.arena, "builtin func ", nm), "Formatted output", "", false, false, false, false, false, true, "", 0, 0)
+                        retTy = "void"
+                    } else if nm == "format" {
+                        an.pushOcc(cal.start, cal.end, ws_index.SYM_FUNC, nm, "", "string", "builtin func format(fmt: string, ...) string", "Format string", "", false, false, false, false, false, true, "", 0, 0)
+                        retTy = "string"
+                    } else if nm == "assert" {
+                        an.pushOcc(cal.start, cal.end, ws_index.SYM_FUNC, nm, "", "void", "builtin func assert(cond: bool, msg?: string)", "Runtime/test assertion", "", false, false, false, false, false, true, "", 0, 0)
+                        retTy = "void"
+                    } else if nm == "assertEq" {
+                        an.pushOcc(cal.start, cal.end, ws_index.SYM_FUNC, nm, "", "void", "builtin func assertEq(actual: T, expected: T)", "Runtime/test equality assertion", "", false, false, false, false, false, true, "", 0, 0)
+                        retTy = "void"
+                    } else if nm == "box" {
+                        retTy = "*u8"
+                        if ex.args != null {
+                            let bargs: *arena_util.ArenaList = ex.args
+                            if bargs.len() > 0 {
+                                argTy := an.analyzeExpr(bargs.get(0) as *parser.ExprNode, true)
+                                an.pushOcc(cal.start, cal.end, ws_index.SYM_FUNC, nm, "", arena_util.arenaConcat(an.arena, "*", argTy), "builtin func box(val: T) *T", "Heap-allocate value", "", false, false, false, false, false, true, "", 0, 0)
+                                return arena_util.arenaConcat(an.arena, "*", argTy)
+                            }
+                        }
+                    } else if isPrimitiveTypeName(nm) {
+                        retTy = nm
+                    } else if bytes.strStartsWith(nm, "__") {
+                        retTy = "usize"
+                        if nm == "__arena_create" || nm == "__arena_alloc" { retTy = "?*u8" }
+                        else if nm == "__sys_getenv" || nm == "__sys_getcwd" || nm == "__argv" { retTy = "?string" }
+                        else if nm == "__alloc" || nm == "__ptr_add" || nm == "__usize_to_ptr" || nm == "__str_to_ptr" || nm == "__cast_i64_ptr" { retTy = "*u8" }
+                        else if nm == "__cast_ptr_usize" { retTy = "*usize" }
+                        else if nm == "__cast_ptr_i64" { retTy = "*i64" }
+                        else if nm == "__cast_ptr_u64" { retTy = "*u64" }
+                        else if nm == "__ptr_to_str" || nm == "__target_os" || nm == "__target_arch" { retTy = "string" }
+                        else if nm == "__sys_open" || nm == "__sys_read" || nm == "__sys_write_fd" || nm == "__sys_fsize" || nm == "__net_read" || nm == "__net_write" { retTy = "isize" }
+                        else if nm == "__sys_chdir" || nm == "__sys_setenv" || nm == "__sys_mtime" || nm == "__sys_mkdir" || nm == "__sys_unlink" || nm == "__sys_rmdir" || nm == "__sys_rename" || nm == "__sys_close" || nm == "__sys_getpid" || nm == "__stdin_poll" || nm == "__net_connect" || nm == "__net_bind_listen" || nm == "__net_close" || nm == "__net_set_timeout" || nm == "__thread_join" || nm == "__thread_detach" { retTy = "i32" }
+                        else if nm == "__clock_ms" || nm == "__clock_ns" || nm == "__net_socket" || nm == "__net_accept" || nm == "__atomic_load_i64" || nm == "__atomic_add_i64" || nm == "__atomic_sub_i64" || nm == "__atomic_swap_i64" || nm == "__thread_spawn" || nm == "__thread_cpu_count" || nm == "__thread_current_id" { retTy = "i64" }
+                        else if nm == "__atomic_cas_i64" { retTy = "bool" }
+                        else if nm == "__net_local_port" { retTy = "u16" }
+                        else if nm == "__sleep_ms" || nm == "__memcpy" || nm == "__memzero" || nm == "__sys_dir_close" || nm == "__arena_reset" || nm == "__arena_destroy" || nm == "__atomic_store_i64" || nm == "__thread_yield" { retTy = "void" }
+                    } else {
+                        fnSym := an.findLocalDeclSym(ws_index.SYM_FUNC, "", nm)
+                        if fnSym != null {
+                            let s: *ws_index.WsSymbol = fnSym
+                            retTy = s.typeStr
+                            calleeParams = s.params
+                            an.pushOcc(cal.start, cal.end, s.kind, s.name, "", s.typeStr, s.sig, s.doc, "", false, false, isOptionalTypeStr(s.typeStr), false, false, s.isStd, s.uri, s.nameStart, s.nameEnd)
+                        } else {
+                            lsOpt := an.resolveLocal(nm)
+                            if lsOpt != null && bytes.strStartsWith(lsOpt.typeStr, "func(") {
+                                let ls: *LocalSym = lsOpt
+                                retTy = extractFuncRetStr(ls.typeStr)
+                                an.pushOcc(cal.start, cal.end, ls.kind, ls.name, "", ls.typeStr, ls.typeStr, ls.doc, ownStateLabel(ls.ownState), false, ls.isMut, false, false, false, false, an.uri, ls.defStart, ls.defEnd)
+                            } else {
+                                an.addDiag(cal.start, cal.end, lexer.SEV_ERROR, "E0109", arena_util.arenaConcat(an.arena, "undefined function ", nm))
+                            }
+                        }
+                    }
+                } else if cal.kind == parser.EXPR_FIELD {
+                    if cal.left != null {
+                        let recvObj: *parser.ExprNode = cal.left
+                        if recvObj.kind == parser.EXPR_IDENT && an.isImportedPkg(recvObj.text) {
+                            retTy = an.analyzeExpr(cal, false)
+                            ms := an.wsIdx.findSymbolInPkg(recvObj.text, "", cal.text)
+                            if ms != null { calleeParams = ms.params }
+                        } else {
+                            isMethodCall = true
+                            recvTy := an.analyzeExpr(recvObj, false)
+                            if isOptionalTypeStr(recvTy) || recvTy == "null" {
+                                an.addDiag(cal.start, cal.end, lexer.SEV_ERROR, "E0301", arena_util.arenaConcat(an.arena, "cannot access member on nullable type ", recvTy))
+                            } else if bytes.strLen(cal.text) > 0 {
+                                msOpt := an.findTypeMember(recvTy, cal.text)
+                                if msOpt != null {
+                                    let ms: *ws_index.WsSymbol = msOpt
+                                    if bytes.strStartsWith(ms.typeStr, "func(") && ms.kind == ws_index.SYM_FIELD {
+                                        retTy = extractFuncRetStr(ms.typeStr)
+                                    } else {
+                                        retTy = ms.typeStr
+                                        calleeParams = ms.params
+                                    }
+                                    an.pushOcc(cal.nameStart, cal.nameEnd, ms.kind, ms.name, ms.ownerType, ms.typeStr, ms.sig, ms.doc, "", false, ms.isMut, isOptionalTypeStr(ms.typeStr), false, false, ms.isStd, ms.uri, ms.nameStart, ms.nameEnd)
+                                }
+                            }
+                        }
+                    } else {
+                        retTy = an.analyzeExpr(cal, false)
+                    }
+                } else {
+                    retTy = an.analyzeExpr(cal, false)
+                }
+            }
+            if ex.args != null {
+                let args: *arena_util.ArenaList = ex.args
+                let i: usize = 0
+                while i < args.len() {
+                    argNode := args.get(i) as *parser.ExprNode
+                    an.analyzeExpr(argNode, true)
+                    if calleeParams != null {
+                        let plist: *arena_util.ArenaList = calleeParams
+                        pIdx := if isMethodCall : i + 1 ?: i
+                        if pIdx < plist.len() && bytes.strLen(argNode.argName) == 0 {
+                            wp := plist.get(pIdx) as *ws_index.WsParam
+                            if argNode.kind != parser.EXPR_IDENT || argNode.text != wp.name {
+                                an.pushInlay(argNode.start, arena_util.arenaConcat(an.arena, wp.name, ": "), 2)
+                            }
+                        }
+                    }
+                    i = i + 1
+                }
+            }
+            return retTy
+        }
+
+        if ex.kind == parser.EXPR_INDEX {
+            lt := an.analyzeExpr(ex.left, false)
+            an.analyzeExpr(ex.right, false)
+            if isOptionalTypeStr(lt) || lt == "null" {
+                an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0301", "cannot index nullable value without null check")
+                return "unknown"
+            }
+            if bytes.strStartsWith(lt, "*") {
+                return unwrapPointerStr(lt)
+            }
+            if bytes.strStartsWith(lt, "[") {
+                semi := bytes.strIndexOfByte(lt, ';')
+                if semi > 1 {
+                    return bytes.strSlice(lt, 1, usize(semi))
+                }
+            }
+            return "unknown"
+        }
+
+        if ex.kind == parser.EXPR_ARRAY {
+            let elemTy: string = "unknown"
+            if ex.args != null {
+                let elems: *arena_util.ArenaList = ex.args
+                let i: usize = 0
+                while i < elems.len() {
+                    et := an.analyzeExpr(elems.get(i) as *parser.ExprNode, true)
+                    if elemTy == "unknown" {
+                        elemTy = et
+                    } else if (elemTy == "int" && isConcreteIntType(et)) || (elemTy == "float" && (et == "f32" || et == "f64")) {
+                        elemTy = et
+                    }
+                    i = i + 1
+                }
+                buf := arena_util.newArenaBuf(an.arena, 32)
+                buf.push('[')
+                buf.appendStr(elemTy)
+                buf.appendStr("; ")
+                buf.appendU64(u64(elems.len()))
+                buf.push(']')
+                return buf.toString()
+            }
+            return "[unknown; 0]"
+        }
+
+        if ex.kind == parser.EXPR_STRUCT_LIT {
+            tyStr := an.checkTypeExists(ex.ty)
+            if ex.args != null {
+                let inits: *arena_util.ArenaList = ex.args
+                let i: usize = 0
+                while i < inits.len() {
+                    fi := inits.get(i) as *parser.FieldInitNode
+                    an.analyzeExpr(fi.val, true)
+                    fSym := an.findTypeMember(tyStr, fi.name)
+                    if fSym != null {
+                        let s: *ws_index.WsSymbol = fSym
+                        an.pushOcc(fi.nameStart, fi.nameEnd, s.kind, s.name, s.ownerType, s.typeStr, s.sig, s.doc, "", false, s.isMut, isOptionalTypeStr(s.typeStr), false, false, s.isStd, s.uri, s.nameStart, s.nameEnd)
+                    }
+                    i = i + 1
+                }
+            }
+            return tyStr
+        }
+
+        if ex.kind == parser.EXPR_FUNC && ex.fnDecl != null {
+            let fn: *parser.FuncDecl = ex.fnDecl
+            buf := arena_util.newArenaBuf(an.arena, 48)
+            buf.appendStr("func(")
+            prevRet := an.curFnRet
+            prevEnv := an.snapNullLocals()
+            prevFields := an.cloneFieldList(an.nonNullFields)
+            an.enterScope()
+            let i: usize = 0
+            while i < fn.params.len() {
+                pd := fn.params.get(i) as *parser.ParamDecl
+                pty := an.checkTypeExists(pd.ty)
+                if i > 0 { buf.appendStr(", ") }
+                buf.appendStr(pty)
+                psym := an.defLocal(pd.name, ws_index.SYM_PARAM, pty, false, pd.nameStart, pd.nameEnd, "")
+                an.pushOcc(pd.nameStart, pd.nameEnd, ws_index.SYM_PARAM, pd.name, "", pty, arena_util.arenaConcat(an.arena, pd.name, arena_util.arenaConcat(an.arena, ": ", pty)), "", ownStateLabel(psym.ownState), true, false, isOptionalTypeStr(pty), false, false, false, an.uri, pd.nameStart, pd.nameEnd)
+                i = i + 1
+            }
+            buf.push(')')
+            let retTy: string = "void"
+            if fn.retTy != null {
+                retTy = an.checkTypeExists(fn.retTy)
+                if retTy != "void" {
+                    buf.push(' ')
+                    buf.appendStr(retTy)
+                }
+            }
+            an.curFnRet = retTy
+            if fn.body != null {
+                an.analyzeStmt(fn.body)
+            }
+            an.exitScope()
+            an.restoreNullLocals(prevEnv)
+            an.nonNullFields = prevFields
+            an.curFnRet = prevRet
+            return buf.toString()
+        }
+
+        if ex.kind == parser.EXPR_IF {
+            an.analyzeExpr(ex.cond, false)
+            preSnap := an.snapOwnStates()
+            preNull := an.snapNullLocals()
+            preFields := an.cloneFieldList(an.nonNullFields)
+
+            // Then branch: apply `x != null` / `v.arr != null` refinements
+            an.applyNullCond(ex.cond, true)
+            t1 := an.analyzeExpr(ex.left, false)
+            leftSnap := an.snapOwnStates()
+            leftNull := an.snapNullLocals()
+            leftFields := an.nonNullFields
+
+            an.restoreNullLocals(preNull)
+            an.nonNullFields = an.cloneFieldList(preFields)
+            an.restoreOwnStates(preSnap)
+
+            // Else branch: apply `x == null` / `v.arr == null` refinements
+            an.applyNullCond(ex.cond, false)
+            t2 := an.analyzeExpr(ex.right, false)
+            rightSnap := an.snapOwnStates()
+            rightNull := an.snapNullLocals()
+            rightFields := an.nonNullFields
+
+            leftTerm := t1 == "never"
+            rightTerm := t2 == "never"
+            an.joinOwnStates(leftSnap, rightSnap, leftTerm, rightTerm, preSnap)
+            if leftTerm && rightTerm {
+                an.restoreNullLocals(preNull)
+                an.nonNullFields = preFields
+            } else if leftTerm {
+                an.restoreNullLocals(rightNull)
+                an.nonNullFields = rightFields
+            } else if rightTerm {
+                an.restoreNullLocals(leftNull)
+                an.nonNullFields = leftFields
+            } else {
+                an.joinNullLocals(leftNull, rightNull, preNull)
+                an.nonNullFields = an.intersectFieldLists(leftFields, rightFields)
+            }
+            if t1 == "null" && t2 != "unknown" && t2 != "null" {
+                return arena_util.arenaConcat(an.arena, "?", t2)
+            }
+            if t2 == "null" && t1 != "unknown" && t1 != "null" {
+                return arena_util.arenaConcat(an.arena, "?", t1)
+            }
+            if t1 == "int" && isConcreteIntType(t2) { return t2 }
+            if t1 == "float" && (t2 == "f32" || t2 == "f64") { return t2 }
+            if t1 != "unknown" { return t1 }
+            return t2
+        }
+
+        if ex.kind == parser.EXPR_MATCH {
+            mt := an.analyzeExpr(ex.left, false)
+            if isOptionalTypeStr(mt) || mt == "null" {
+                an.addDiag(ex.start, ex.end, lexer.SEV_ERROR, "E0301", arena_util.arenaConcat(an.arena, "cannot match on nullable type ", mt))
+                return "unknown"
+            }
+            let resTy: string = "unknown"
+            if ex.args != null {
+                let arms: *arena_util.ArenaList = ex.args
+                preSnap := an.snapOwnStates()
+                aggMoved := arena_util.newArenaList(an.arena, preSnap.len() + 4)
+                let aggI: usize = 0
+                while aggI < preSnap.len() {
+                    aggMoved.push(preSnap.get(aggI))
+                    aggI = aggI + 1
+                }
+                let i: usize = 0
+                while i < arms.len() {
+                    an.restoreOwnStates(preSnap)
+                    arm := arms.get(i) as *parser.MatchArmNode
+                    an.enterScope()
+                    let bi: usize = 0
+                    while bi < arm.binds.len() {
+                        mb := arm.binds.get(bi) as *parser.MatchBind
+                        if mb.name != "_" {
+                            an.defLocal(mb.name, ws_index.SYM_VAR, "unknown", false, mb.start, mb.end, "Pattern binding")
+                        }
+                        bi = bi + 1
+                    }
+                    let armTerm: bool = false
+                    if arm.body != null {
+                        let bStmt: *parser.StmtNode = arm.body
+                        if bStmt.kind == parser.STMT_EXPR {
+                            an.warnTrailingSemi(bStmt.hasSemi, bStmt.semiStart, bStmt.semiEnd)
+                            at := an.analyzeExpr(bStmt.expr, false)
+                            if resTy == "unknown" { resTy = at }
+                            an.checkExprEscapeAtDepth(bStmt.expr, an.scopeDepth, arm.start, arm.end)
+                        } else if bStmt.kind == parser.STMT_BLOCK && bStmt.stmts != null {
+                            an.warnTrailingSemi(bStmt.hasSemi, bStmt.semiStart, bStmt.semiEnd)
+                            armTerm = stmtAlwaysTerminates(bStmt)
+                            an.enterScope()
+                            let list: *arena_util.ArenaList = bStmt.stmts
+                            let si: usize = 0
+                            let sn: usize = list.len()
+                            while si < sn {
+                                sNode := list.get(si) as *parser.StmtNode
+                                if si + 1 == sn && sNode.kind == parser.STMT_EXPR && !armTerm {
+                                    an.warnTrailingSemi(sNode.hasSemi, sNode.semiStart, sNode.semiEnd)
+                                    at := an.analyzeExpr(sNode.expr, true)
+                                    if resTy == "unknown" { resTy = at }
+                                    an.checkExprEscapeAtDepth(sNode.expr, an.scopeDepth, arm.start, arm.end)
+                                } else {
+                                    an.analyzeStmt(sNode)
+                                }
+                                si = si + 1
+                            }
+                            an.exitScope()
+                        } else {
+                            armTerm = stmtAlwaysTerminates(bStmt)
+                            an.analyzeStmt(bStmt)
+                        }
+                    }
+                    if !armTerm {
+                        let li: usize = 0
+                        while li < aggMoved.len() && li < an.locals.len() {
+                            ls := an.locals.get(li) as *LocalSym
+                            if ls.ownState == OWN_MOVED {
+                                aggMoved.set(li, usize(OWN_MOVED) as *u8)
+                            }
+                            li = li + 1
+                        }
+                    }
+                    an.exitScope()
+                    i = i + 1
+                }
+                an.restoreOwnStates(aggMoved)
+            }
+            return resTy
+        }
+
+        "unknown"
+    }
+
+    func snapOwnStates(an: *Analyzer) *arena_util.ArenaList {
+        snap := arena_util.newArenaList(an.arena, an.locals.len() + 4)
+        let i: usize = 0
+        while i < an.locals.len() {
+            ls := an.locals.get(i) as *LocalSym
+            snap.push(usize(ls.ownState) as *u8)
+            i = i + 1
+        }
+        snap
+    }
+
+    func restoreOwnStates(an: *Analyzer, snap: *arena_util.ArenaList) {
+        let i: usize = 0
+        while i < snap.len() && i < an.locals.len() {
+            ls := an.locals.get(i) as *LocalSym
+            ls.ownState = i32(snap.get(i) as usize)
+            i = i + 1
+        }
+    }
+
+    func joinOwnStates(an: *Analyzer, left: *arena_util.ArenaList, right: *arena_util.ArenaList, leftTerm: bool, rightTerm: bool, pre: *arena_util.ArenaList) {
+        if leftTerm && rightTerm {
+            an.restoreOwnStates(pre)
+            return
+        }
+        if leftTerm {
+            an.restoreOwnStates(right)
+            return
+        }
+        if rightTerm {
+            an.restoreOwnStates(left)
+            return
+        }
+        let i: usize = 0
+        while i < pre.len() && i < an.locals.len() {
+            ls := an.locals.get(i) as *LocalSym
+            lSt := if i < left.len() : i32(left.get(i) as usize) ?: OWN_OWNED
+            rSt := if i < right.len() : i32(right.get(i) as usize) ?: OWN_OWNED
+            if lSt == OWN_MOVED || rSt == OWN_MOVED {
+                ls.ownState = OWN_MOVED
+            } else {
+                ls.ownState = i32(pre.get(i) as usize)
+            }
+            i = i + 1
+        }
+    }
+
+    func hasNonNullFieldRaw(an: *Analyzer, key: string) bool {
+        let i: usize = 0
+        while i < an.nonNullFields.len() {
+            fk := (an.nonNullFields.get(i) as *u8) as string
+            if fk == key {
+                return true
+            }
+            i = i + 1
+        }
+        false
+    }
+
+    func hasNonNullField(an: *Analyzer, objName: string, fieldName: string) bool {
+        key := arena_util.arenaConcat(an.arena, objName, arena_util.arenaConcat(an.arena, ".", fieldName))
+        an.hasNonNullFieldRaw(key)
+    }
+
+    func cloneFieldList(an: *Analyzer, src: *arena_util.ArenaList) *arena_util.ArenaList {
+        copy := arena_util.newArenaList(an.arena, src.len() + 4)
+        let i: usize = 0
+        while i < src.len() {
+            copy.push(src.get(i))
+            i = i + 1
+        }
+        copy
+    }
+
+    func clearNonNullFieldsFor(an: *Analyzer, objName: string) {
+        prefix := arena_util.arenaConcat(an.arena, objName, ".")
+        kept := arena_util.newArenaList(an.arena, an.nonNullFields.len() + 4)
+        let i: usize = 0
+        while i < an.nonNullFields.len() {
+            fk := (an.nonNullFields.get(i) as *u8) as string
+            if !bytes.strStartsWith(fk, prefix) {
+                kept.push(fk as *u8)
+            }
+            i = i + 1
+        }
+        an.nonNullFields = kept
+    }
+
+    func setNonNullFieldState(an: *Analyzer, objName: string, fieldName: string, nonNull: bool) {
+        key := arena_util.arenaConcat(an.arena, objName, arena_util.arenaConcat(an.arena, ".", fieldName))
+        if nonNull {
+            if !an.hasNonNullFieldRaw(key) {
+                an.nonNullFields.push(key as *u8)
+            }
+            return
+        }
+        kept := arena_util.newArenaList(an.arena, an.nonNullFields.len() + 4)
+        let i: usize = 0
+        while i < an.nonNullFields.len() {
+            fk := (an.nonNullFields.get(i) as *u8) as string
+            if fk != key {
+                kept.push(fk as *u8)
+            }
+            i = i + 1
+        }
+        an.nonNullFields = kept
+    }
+
+    func snapNullLocals(an: *Analyzer) *arena_util.ArenaList {
+        snap := arena_util.newArenaList(an.arena, an.locals.len() + 4)
+        let i: usize = 0
+        while i < an.locals.len() {
+            ls := an.locals.get(i) as *LocalSym
+            snap.push(usize(if ls.isNonNull : 1 ?: 0) as *u8)
+            i = i + 1
+        }
+        snap
+    }
+
+    func restoreNullLocals(an: *Analyzer, snap: *arena_util.ArenaList) {
+        let i: usize = 0
+        while i < snap.len() && i < an.locals.len() {
+            ls := an.locals.get(i) as *LocalSym
+            ls.isNonNull = i32(snap.get(i) as usize) != 0
+            i = i + 1
+        }
+    }
+
+    func joinNullLocals(an: *Analyzer, a: *arena_util.ArenaList, b: *arena_util.ArenaList, pre: *arena_util.ArenaList) {
+        let i: usize = 0
+        while i < pre.len() && i < an.locals.len() {
+            ls := an.locals.get(i) as *LocalSym
+            aOk := i < a.len() && i32(a.get(i) as usize) != 0
+            bOk := i < b.len() && i32(b.get(i) as usize) != 0
+            ls.isNonNull = aOk && bOk
+            i = i + 1
+        }
+    }
+
+    func intersectFieldLists(an: *Analyzer, a: *arena_util.ArenaList, b: *arena_util.ArenaList) *arena_util.ArenaList {
+        out := arena_util.newArenaList(an.arena, a.len() + 4)
+        let i: usize = 0
+        while i < a.len() {
+            fk := (a.get(i) as *u8) as string
+            let j: usize = 0
+            while j < b.len() {
+                bk := (b.get(j) as *u8) as string
+                if fk == bk {
+                    out.push(fk as *u8)
+                    break
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        out
+    }
+
+    func applyNullCond(an: *Analyzer, cond: ?*parser.ExprNode, expectNeq: bool) {
+        locs := arena_util.newArenaList(an.arena, 4)
+        flds := arena_util.newArenaList(an.arena, 4)
+        an.collectNullChecks(cond, expectNeq, locs, flds)
+        let i: usize = 0
+        while i < locs.len() {
+            ls := locs.get(i) as *LocalSym
+            ls.isNonNull = true
+            i = i + 1
+        }
+        let fi: usize = 0
+        while fi < flds.len() {
+            fk := (flds.get(fi) as *u8) as string
+            if !an.hasNonNullFieldRaw(fk) {
+                an.nonNullFields.push(fk as *u8)
+            }
+            fi = fi + 1
+        }
+    }
+
+    func collectNullChecks(an: *Analyzer, cond: ?*parser.ExprNode, expectNeq: bool, outLocals: *arena_util.ArenaList, outFields: *arena_util.ArenaList) {
+        if cond == null {
+            return
+        }
+        let c: *parser.ExprNode = cond
+        if c.kind == parser.EXPR_PREFIX && c.op == "!" {
+            an.collectNullChecks(c.right, !expectNeq, outLocals, outFields)
+            return
+        }
+        if c.kind == parser.EXPR_INFIX {
+            if (expectNeq && c.op == "!=") || (!expectNeq && c.op == "==") {
+                if c.left != null && c.right != null {
+                    let l: *parser.ExprNode = c.left
+                    let r: *parser.ExprNode = c.right
+                    let tgtOpt: ?*parser.ExprNode = null
+                    if r.kind == parser.EXPR_NULL {
+                        tgtOpt = l
+                    } else if l.kind == parser.EXPR_NULL {
+                        tgtOpt = r
+                    }
+                    if tgtOpt != null {
+                        let tgt: *parser.ExprNode = tgtOpt
+                        if tgt.kind == parser.EXPR_IDENT {
+                            ls := an.resolveLocal(tgt.text)
+                            if ls != null {
+                                outLocals.push(ls as *u8)
+                            }
+                        } else if tgt.kind == parser.EXPR_FIELD && tgt.left != null {
+                            let obj: *parser.ExprNode = tgt.left
+                            if obj.kind == parser.EXPR_IDENT && bytes.strLen(tgt.text) > 0 {
+                                key := arena_util.arenaConcat(an.arena, obj.text, arena_util.arenaConcat(an.arena, ".", tgt.text))
+                                outFields.push(key as *u8)
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            if (expectNeq && c.op == "&&") || (!expectNeq && c.op == "||") {
+                an.collectNullChecks(c.left, expectNeq, outLocals, outFields)
+                an.collectNullChecks(c.right, expectNeq, outLocals, outFields)
+            }
+        }
+    }
+
+    func analyzeStmt(an: *Analyzer, stOpt: ?*parser.StmtNode) {
+        if stOpt == null {
+            return
+        }
+        let st: *parser.StmtNode = stOpt
+        an.warnTrailingSemi(st.hasSemi, st.semiStart, st.semiEnd)
+        if st.kind == parser.STMT_SEMI {
+            return
+        }
+        if st.kind == parser.STMT_BLOCK {
+            an.enterScope()
+            if st.stmts != null {
+                let list: *arena_util.ArenaList = st.stmts
+                let i: usize = 0
+                while i < list.len() {
+                    an.analyzeStmt(list.get(i) as *parser.StmtNode)
+                    i = i + 1
+                }
+            }
+            an.exitScope()
+            return
+        }
+        if st.kind == parser.STMT_LET {
+            let declTy: string = "unknown"
+            if st.ty != null {
+                declTy = an.checkTypeExists(st.ty)
+            }
+            let valTy: string = "unknown"
+            if st.expr != null {
+                valTy = an.analyzeExpr(st.expr, true)
+            }
+            if st.ty != null && valTy != "unknown" && !typesCompat(declTy, valTy) {
+                if valTy == "null" && !isOptionalTypeStr(declTy) {
+                    an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0303", arena_util.arenaConcat(an.arena, "cannot assign null to non-optional type ", declTy))
+                } else {
+                    an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0202", arena_util.arenaConcat(an.arena, "type mismatch in declaration of ", st.name))
+                }
+            } else if st.ty == null {
+                if valTy == "null" {
+                    an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0304", arena_util.arenaConcat(an.arena, "cannot infer type from null for ", st.name))
+                } else if valTy == "int" {
+                    declTy = "i32"
+                } else if valTy == "float" {
+                    declTy = "f64"
+                } else {
+                    declTy = valTy
+                }
+                if declTy != "unknown" && st.nameEnd > st.nameStart {
+                    an.pushInlay(st.nameEnd, arena_util.arenaConcat(an.arena, ": ", declTy), 1)
+                }
+            }
+            if st.name == "_" {
+                return
+            }
+            ls := an.defLocal(st.name, if st.isMut : ws_index.SYM_VAR ?: ws_index.SYM_CONST, declTy, st.isMut, st.nameStart, st.nameEnd, st.doc)
+            if st.expr != null {
+                alList := arena_util.newArenaList(an.arena, 4)
+                an.collectExprAliases(st.expr, alList)
+                if alList.len() > 0 {
+                    ls.aliasTarget = alList.get(0) as *LocalSym
+                    ls.aliasTargets = alList
+                }
+            }
+            an.pushOcc(st.nameStart, st.nameEnd, ls.kind, ls.name, "", declTy, arena_util.arenaConcat(an.arena, if st.isMut : "let " ?: "const ", arena_util.arenaConcat(an.arena, ls.name, arena_util.arenaConcat(an.arena, ": ", declTy))), st.doc, ownStateLabel(ls.ownState), true, st.isMut, isOptionalTypeStr(declTy), false, false, false, an.uri, st.nameStart, st.nameEnd)
+            return
+        }
+        if st.kind == parser.STMT_ASSIGN {
+            tTy := an.analyzeExpr(st.target, false)
+            vTy := an.analyzeExpr(st.expr, true)
+            if st.target != null {
+                let tgt: *parser.ExprNode = st.target
+                if tgt.kind == parser.EXPR_IDENT {
+                    an.clearNonNullFieldsFor(tgt.text)
+                    lsOpt := an.resolveLocal(tgt.text)
+                    if lsOpt != null {
+                        let ls: *LocalSym = lsOpt
+                        tTy = ls.typeStr
+                        if !ls.isMut {
+                            an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0204", arena_util.arenaConcat(an.arena, "cannot assign to immutable ", ls.name))
+                        }
+                        if ls.ownState == OWN_BORROWED || ls.ownState == OWN_BORROWED_MUT {
+                            an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0604", arena_util.arenaConcat(an.arena, "cannot assign while borrowed: ", ls.name))
+                        } else {
+                            ls.ownState = OWN_OWNED
+                        }
+                        if st.expr != null {
+                            alList := arena_util.newArenaList(an.arena, 4)
+                            an.collectExprAliases(st.expr, alList)
+                            if alList.len() > 0 {
+                                ls.aliasTarget = alList.get(0) as *LocalSym
+                                ls.aliasTargets = alList
+                                let ai: usize = 0
+                                while ai < alList.len() {
+                                    al := alList.get(ai) as *LocalSym
+                                    if al.kind != ws_index.SYM_PARAM && al.scopeDepth != 999999 && al.scopeDepth > ls.scopeDepth && !bytes.strStartsWith(al.typeStr, "*") {
+                                        an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0605", arena_util.arenaConcat(an.arena, "cannot assign reference to inner-scope local variable ", al.name))
+                                        break
+                                    }
+                                    ai = ai + 1
+                                }
+                            } else {
+                                ls.aliasTarget = null
+                                ls.aliasTargets = null
+                            }
+                        }
+                        if vTy == "null" || isOptionalTypeStr(vTy) {
+                            ls.isNonNull = false
+                        } else if ls.isOpt {
+                            ls.isNonNull = true
+                        }
+                    }
+                } else if tgt.kind == parser.EXPR_FIELD && tgt.left != null {
+                    let obj: *parser.ExprNode = tgt.left
+                    if obj.kind == parser.EXPR_IDENT {
+                        objLs := an.resolveLocal(obj.text)
+                        if objLs != null {
+                            memDecl := an.findTypeMember(objLs.typeStr, tgt.text)
+                            if memDecl != null {
+                                tTy = memDecl.typeStr
+                            }
+                        }
+                        if vTy == "null" || isOptionalTypeStr(vTy) || vTy == "unknown" {
+                            an.setNonNullFieldState(obj.text, tgt.text, false)
+                        } else {
+                            an.setNonNullFieldState(obj.text, tgt.text, true)
+                        }
+                    }
+                }
+            }
+            if tTy != "unknown" && vTy != "unknown" && !typesCompat(tTy, vTy) {
+                an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0202", "assignment type mismatch")
+            }
+            return
+        }
+        if st.kind == parser.STMT_RETURN {
+            if st.expr != null {
+                rTy := an.analyzeExpr(st.expr, true)
+                if an.curFnRet == "void" && rTy != "void" && rTy != "unknown" && rTy != "never" {
+                    an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0405", "cannot return a value from void function")
+                } else if an.curFnRet != "void" && !typesCompat(an.curFnRet, rTy) {
+                    an.addDiag(st.start, st.end, lexer.SEV_ERROR, "E0202", "return type mismatch")
+                }
+                an.checkReturnEscape(st.expr, st.start, st.end)
+            }
+            return
+        }
+        if st.kind == parser.STMT_IF {
+            an.analyzeExpr(st.expr, false)
+            preOwn := an.snapOwnStates()
+            preNull := an.snapNullLocals()
+            preFields := an.cloneFieldList(an.nonNullFields)
+
+            // Then branch: apply `x != null` / `v.arr != null` refinements
+            an.applyNullCond(st.expr, true)
+            an.analyzeStmt(st.thenStmt)
+            thenTerm := stmtAlwaysTerminates(st.thenStmt)
+            thenOwn := an.snapOwnStates()
+            thenNull := an.snapNullLocals()
+            thenFields := an.nonNullFields
+
+            // Restore pre-if state before analyzing else branch
+            an.restoreNullLocals(preNull)
+            an.nonNullFields = an.cloneFieldList(preFields)
+            an.restoreOwnStates(preOwn)
+
+            if st.elseStmt != null {
+                an.applyNullCond(st.expr, false)
+                an.analyzeStmt(st.elseStmt)
+                elseTerm := stmtAlwaysTerminates(st.elseStmt)
+                elseOwn := an.snapOwnStates()
+                elseNull := an.snapNullLocals()
+                elseFields := an.nonNullFields
+
+                an.joinOwnStates(thenOwn, elseOwn, thenTerm, elseTerm, preOwn)
+                if thenTerm && elseTerm {
+                    an.restoreNullLocals(preNull)
+                    an.nonNullFields = preFields
+                } else if thenTerm {
+                    an.restoreNullLocals(elseNull)
+                    an.nonNullFields = elseFields
+                } else if elseTerm {
+                    an.restoreNullLocals(thenNull)
+                    an.nonNullFields = thenFields
+                } else {
+                    an.joinNullLocals(thenNull, elseNull, preNull)
+                    an.nonNullFields = an.intersectFieldLists(thenFields, elseFields)
+                }
+            } else {
+                if thenTerm {
+                    an.restoreOwnStates(preOwn)
+                    an.applyNullCond(st.expr, false)
+                } else {
+                    an.restoreOwnStates(thenOwn)
+                    an.joinNullLocals(thenNull, preNull, preNull)
+                    an.nonNullFields = an.intersectFieldLists(thenFields, preFields)
+                }
+            }
+            return
+        }
+        if st.kind == parser.STMT_WHILE {
+            an.analyzeExpr(st.expr, false)
+            preNull := an.snapNullLocals()
+            preFields := an.cloneFieldList(an.nonNullFields)
+            an.applyNullCond(st.expr, true)
+            an.loopDepths.push(an.scopeDepth as *u8)
+            an.analyzeStmt(st.thenStmt)
+            an.loopDepths.pop()
+            an.restoreNullLocals(preNull)
+            an.nonNullFields = preFields
+            return
+        }
+        if st.kind == parser.STMT_FOR {
+            an.analyzeExpr(st.expr, false)
+            an.enterScope()
+            an.loopDepths.push((an.scopeDepth - 1) as *u8)
+            if bytes.strLen(st.name) > 0 {
+                ls := an.defLocal(st.name, ws_index.SYM_CONST, "i32", false, st.nameStart, st.nameEnd, "Loop variable")
+                an.pushOcc(st.nameStart, st.nameEnd, ws_index.SYM_CONST, st.name, "", "i32", arena_util.arenaConcat(an.arena, st.name, ": i32"), "Loop variable", "owned", true, false, false, false, false, false, an.uri, st.nameStart, st.nameEnd)
+            }
+            an.analyzeStmt(st.thenStmt)
+            an.loopDepths.pop()
+            an.exitScope()
+            return
+        }
+        if st.kind == parser.STMT_EXPR {
+            an.analyzeExpr(st.expr, false)
+        }
+    }
+
+    func analyzeFunc(an: *Analyzer, fn: *parser.FuncDecl) {
+        if bytes.strLen(fn.name) > 0 {
+            an.pushOcc(fn.nameStart, fn.nameEnd, if fn.isMethod : ws_index.SYM_METHOD ?: ws_index.SYM_FUNC, fn.name, fn.implType, ws_index.typeNodeToStr(an.arena, fn.retTy), arena_util.arenaConcat(an.arena, "func ", fn.name), fn.doc, "", true, false, false, false, false, false, an.uri, fn.nameStart, fn.nameEnd)
+        }
+        an.nonNullFields = arena_util.newArenaList(an.arena, 16)
+        an.enterScope()
+        an.fnScopeDepth = an.scopeDepth
+        an.curFnRet = an.checkTypeExists(fn.retTy)
+        if fn.isExtern {
+            let epi: usize = 0
+            while epi < fn.params.len() {
+                epd := fn.params.get(epi) as *parser.ParamDecl
+                _ := an.checkTypeExists(epd.ty)
+                epi = epi + 1
+            }
+            an.exitScope()
+            an.nonNullFields = arena_util.newArenaList(an.arena, 8)
+            return
+        }
+        if fn.isTest && fn.params.len() > 0 {
+            an.addDiag(fn.nameStart, fn.nameEnd, lexer.SEV_ERROR, "E0505", "@test functions must take 0 parameters")
+        }
+
+        let pi: usize = 0
+        while pi < fn.params.len() {
+            pd := fn.params.get(pi) as *parser.ParamDecl
+            pTy := an.checkTypeExists(pd.ty)
+            ls := an.defLocal(pd.name, ws_index.SYM_PARAM, pTy, false, pd.nameStart, pd.nameEnd, "Function parameter")
+            an.pushOcc(pd.nameStart, pd.nameEnd, ws_index.SYM_PARAM, pd.name, "", pTy, arena_util.arenaConcat(an.arena, pd.name, arena_util.arenaConcat(an.arena, ": ", pTy)), "Parameter", "owned", true, false, isOptionalTypeStr(pTy), false, false, false, an.uri, pd.nameStart, pd.nameEnd)
+            pi = pi + 1
+        }
+        if fn.body != null {
+            an.analyzeStmt(fn.body)
+            if an.curFnRet != "void" {
+                let bStmt: *parser.StmtNode = fn.body
+                if bStmt.kind == parser.STMT_BLOCK && bStmt.stmts != null {
+                    let stmts: *arena_util.ArenaList = bStmt.stmts
+                    if stmts.len() > 0 {
+                        last := stmts.get(stmts.len() - 1) as *parser.StmtNode
+                        if last.kind == parser.STMT_EXPR {
+                            an.checkReturnEscape(last.expr, last.start, last.end)
+                        }
+                    }
+                }
+            }
+        }
+        an.exitScope()
+        an.nonNullFields = arena_util.newArenaList(an.arena, 8)
+    }
+}
+
+func stmtAlwaysTerminates(stOpt: ?*parser.StmtNode) bool {
+    if stOpt == null {
+        return false
+    }
+    let st: *parser.StmtNode = stOpt
+    if st.kind == parser.STMT_RETURN || st.kind == parser.STMT_BREAK || st.kind == parser.STMT_CONTINUE {
+        return true
+    }
+    if st.kind == parser.STMT_EXPR && st.expr != null {
+        let ex: *parser.ExprNode = st.expr
+        if ex.kind == parser.EXPR_PANIC {
+            return true
+        }
+    }
+    if st.kind == parser.STMT_BLOCK && st.stmts != null {
+        let stmts: *arena_util.ArenaList = st.stmts
+        if stmts.len() > 0 {
+            last := stmts.get(stmts.len() - 1) as *parser.StmtNode
+            return stmtAlwaysTerminates(last)
+        }
+    }
+    if st.kind == parser.STMT_IF {
+        return stmtAlwaysTerminates(st.thenStmt) && stmtAlwaysTerminates(st.elseStmt)
+    }
+    false
+}
+
+pub {
+    func analyzeDocument(scratch: *mem.Arena, wsIdx: *ws_index.WorkspaceIndex, uri: string, path: string, text: string) *AnalysisResult {
+        lexRes := lexer.tokenize(scratch, text)
+        prog := parser.parse(scratch, lexRes)
+        wsIdx.resolveProgramImports(scratch, path, prog)
+        pkgName := ws_index.pkgNameFromPath(scratch, path)
+
+        let an: Analyzer = Analyzer{
+            arena: scratch,
+            wsIdx: wsIdx,
+            uri: uri,
+            pkgName: pkgName,
+            prog: prog,
+            diags: prog.diags,
+            occs: arena_util.newArenaList(scratch, 128),
+            inlays: arena_util.newArenaList(scratch, 32),
+            scopeSnaps: arena_util.newArenaList(scratch, 64),
+            importedPkgs: prog.imports,
+            locals: arena_util.newArenaList(scratch, 64),
+            nonNullFields: arena_util.newArenaList(scratch, 16),
+            scopeDepth: 0,
+            fnScopeDepth: 1,
+            loopDepths: arena_util.newArenaList(scratch, 8),
+            curFnRet: "void"
+        }
+
+        // Check trailing semicolons on import statements
+        let impIdx: usize = 0
+        while impIdx < prog.imports.len() {
+            imp := prog.imports.get(impIdx) as *parser.ImportNode
+            an.warnTrailingSemi(imp.hasSemi, imp.semiStart, imp.semiEnd)
+            impIdx = impIdx + 1
+        }
+
+        // Record top-level structs, enums, fields, impls, funcs, consts
+        let si: usize = 0
+        while si < prog.structs.len() {
+            sd := prog.structs.get(si) as *parser.StructDecl
+            if bytes.strLen(sd.name) > 0 {
+                an.pushOcc(sd.nameStart, sd.nameEnd, ws_index.SYM_STRUCT, sd.name, "", sd.name, arena_util.arenaConcat(scratch, "struct ", sd.name), sd.doc, "", true, false, false, false, false, false, uri, sd.nameStart, sd.nameEnd)
+                let fi: usize = 0
+                while fi < sd.fields.len() {
+                    fd := sd.fields.get(fi) as *parser.FieldDecl
+                    fTy := an.checkTypeExists(fd.ty)
+                    an.pushOcc(fd.nameStart, fd.nameEnd, ws_index.SYM_FIELD, fd.name, sd.name, fTy, arena_util.arenaConcat(scratch, fd.name, arena_util.arenaConcat(scratch, ": ", fTy)), fd.doc, "", true, !fd.isConst, isOptionalTypeStr(fTy), false, false, false, uri, fd.nameStart, fd.nameEnd)
+                    fi = fi + 1
+                }
+            }
+            si = si + 1
+        }
+
+        let ei: usize = 0
+        while ei < prog.enums.len() {
+            ed := prog.enums.get(ei) as *parser.EnumDecl
+            if bytes.strLen(ed.name) > 0 {
+                an.pushOcc(ed.nameStart, ed.nameEnd, ws_index.SYM_ENUM, ed.name, "", ed.name, arena_util.arenaConcat(scratch, "enum ", ed.name), ed.doc, "", true, false, false, false, false, false, uri, ed.nameStart, ed.nameEnd)
+                let vi: usize = 0
+                while vi < ed.variants.len() {
+                    ev := ed.variants.get(vi) as *parser.EnumVariant
+                    an.pushOcc(ev.nameStart, ev.nameEnd, ws_index.SYM_VARIANT, ev.name, ed.name, ed.name, arena_util.arenaConcat(scratch, ed.name, arena_util.arenaConcat(scratch, ".", ev.name)), "", "", true, false, false, false, false, false, uri, ev.nameStart, ev.nameEnd)
+                    vi = vi + 1
+                }
+            }
+            ei = ei + 1
+        }
+
+        let sti: usize = 0
+        while sti < prog.stmts.len() {
+            an.analyzeStmt(prog.stmts.get(sti) as *parser.StmtNode)
+            sti = sti + 1
+        }
+
+        let fni: usize = 0
+        while fni < prog.funcs.len() {
+            an.analyzeFunc(prog.funcs.get(fni) as *parser.FuncDecl)
+            fni = fni + 1
+        }
+
+        let ii: usize = 0
+        while ii < prog.impls.len() {
+            im := prog.impls.get(ii) as *parser.ImplDecl
+            if bytes.strLen(im.typeName) > 0 {
+                tSym := an.findTypeDecl(im.typeName)
+                if tSym != null {
+                    an.pushOcc(im.nameStart, im.nameEnd, tSym.kind, tSym.name, "", tSym.typeStr, tSym.sig, tSym.doc, "", false, false, false, false, false, tSym.isStd, tSym.uri, tSym.nameStart, tSym.nameEnd)
+                }
+            }
+            let mi: usize = 0
+            while mi < im.methods.len() {
+                an.analyzeFunc(im.methods.get(mi) as *parser.FuncDecl)
+                mi = mi + 1
+            }
+            ii = ii + 1
+        }
+
+        res := arena_util.arenaAllocRaw(scratch, sizeof(AnalysisResult)) as *AnalysisResult
+        res.uri = uri
+        res.text = text
+        res.pkgName = pkgName
+        res.prog = prog
+        res.diags = an.diags
+        res.occs = an.occs
+        res.inlays = an.inlays
+        res.scopeSnaps = an.scopeSnaps
+        res.importedPkgs = an.importedPkgs
+        res
+    }
+}
+
+func appendLspRangeBuf(out: *arena_util.ArenaBuf, text: string, startOff: usize, endOff: usize) {
+    sPos := bytes.offsetToLspPos(text, startOff)
+    ePos := bytes.offsetToLspPos(text, endOff)
+    out.appendStr("{\"start\":{\"line\":")
+    out.appendU64(u64(sPos.line))
+    out.appendStr(",\"character\":")
+    out.appendU64(u64(sPos.character))
+    out.appendStr("},\"end\":{\"line\":")
+    out.appendU64(u64(ePos.line))
+    out.appendStr(",\"character\":")
+    out.appendU64(u64(ePos.character))
+    out.appendStr("}}")
+}
+
+func appendCompletionItemBuf(out: *arena_util.ArenaBuf, first: *bool, label: string, kind: i64, detail: string, doc: string) {
+    if *first {
+        *first = false
+    } else {
+        out.push(',')
+    }
+    out.appendStr("{\"label\":")
+    out.appendJsonStr(label)
+    out.appendStr(",\"kind\":")
+    out.appendI64(kind)
+    if bytes.strLen(detail) > 0 {
+        out.appendStr(",\"detail\":")
+        out.appendJsonStr(detail)
+    }
+    if bytes.strLen(doc) > 0 {
+        out.appendStr(",\"documentation\":")
+        out.appendJsonStr(doc)
+    }
+    out.push('}')
+}
+
+func wsKindToCompletionKind(k: i32) i64 {
+    if k == ws_index.SYM_FUNC { return 3 }
+    if k == ws_index.SYM_METHOD { return 2 }
+    if k == ws_index.SYM_STRUCT { return 22 }
+    if k == ws_index.SYM_ENUM { return 13 }
+    if k == ws_index.SYM_VARIANT { return 20 }
+    if k == ws_index.SYM_FIELD { return 5 }
+    if k == ws_index.SYM_CONST { return 21 }
+    if k == ws_index.SYM_PARAM || k == ws_index.SYM_VAR { return 6 }
+    if k == ws_index.SYM_MODULE { return 9 }
+    1
+}
+
+pub impl AnalysisResult {
+    func diagnosticsJsonBuf(ar: *AnalysisResult, out: *arena_util.ArenaBuf) {
+        out.push('[')
+        let i: usize = 0
+        while i < ar.diags.len() {
+            if i > 0 { out.push(',') }
+            d := ar.diags.get(i) as *lexer.DiagItem
+            out.appendStr("{\"range\":")
+            appendLspRangeBuf(out, ar.text, d.start, d.end)
+            out.appendStr(",\"severity\":")
+            out.appendI64(i64(d.severity))
+            out.appendStr(",\"code\":")
+            out.appendJsonStr(d.code)
+            out.appendStr(",\"source\":\"whisker-ls\",\"message\":")
+            out.appendJsonStr(d.message)
+            out.push('}')
+            i = i + 1
+        }
+        out.push(']')
+    }
+
+    func findOccAt(ar: *AnalysisResult, offset: usize) ?*SymOcc {
+        let best: ?*SymOcc = null
+        let bestSpan: usize = 999999999
+        let i: usize = 0
+        while i < ar.occs.len() {
+            o := ar.occs.get(i) as *SymOcc
+            if offset >= o.start && offset <= o.end {
+                span := o.end - o.start
+                if span <= bestSpan {
+                    bestSpan = span
+                    best = o
+                }
+            }
+            i = i + 1
+        }
+        best
+    }
+
+    func hoverJsonBuf(ar: *AnalysisResult, scratch: *mem.Arena, offset: usize, out: *arena_util.ArenaBuf) {
+        occOpt := ar.findOccAt(offset)
+        if occOpt == null {
+            out.appendStr("null")
+            return
+        }
+        let o: *SymOcc = occOpt
+        buf := arena_util.newArenaBuf(scratch, 256)
+        buf.appendStr("```sibe\n")
+        if bytes.strLen(o.sig) > 0 {
+            buf.appendStr(o.sig)
+        } else {
+            buf.appendStr(o.name)
+            if bytes.strLen(o.typeStr) > 0 {
+                buf.appendStr(": ")
+                buf.appendStr(o.typeStr)
+            }
+        }
+        buf.appendStr("\n```")
+        if bytes.strLen(o.ownLabel) > 0 {
+            buf.appendStr("\n\n**Ownership:** `")
+            buf.appendStr(o.ownLabel)
+            buf.push('`')
+            if o.isMut {
+                buf.appendStr(" | **Mutability:** `mutable (let)`")
+            } else {
+                buf.appendStr(" | **Mutability:** `immutable`")
+            }
+        }
+        if bytes.strLen(o.doc) > 0 {
+            buf.appendStr("\n\n---\n\n")
+            buf.appendStr(o.doc)
+        }
+
+        out.appendStr("{\"contents\":{\"kind\":\"markdown\",\"value\":")
+        out.appendJsonStr(buf.toString())
+        out.appendStr("},\"range\":")
+        appendLspRangeBuf(out, ar.text, o.start, o.end)
+        out.push('}')
+    }
+
+    func definitionJsonBuf(ar: *AnalysisResult, v: *vfs.Vfs, offset: usize, out: *arena_util.ArenaBuf) {
+        occOpt := ar.findOccAt(offset)
+        if occOpt == null {
+            out.appendStr("null")
+            return
+        }
+        let o: *SymOcc = occOpt
+        if bytes.strLen(o.defUri) == 0 || bytes.strStartsWith(o.defUri, "std://") {
+            out.appendStr("null")
+            return
+        }
+        let targetText: string = ar.text
+        if o.defUri != ar.uri {
+            docOpt := v.readText(os.fromFileUri(o.defUri))
+            if docOpt == null {
+                out.appendStr("null")
+                return
+            }
+            targetText = docOpt
+        }
+        out.appendStr("{\"uri\":")
+        out.appendJsonStr(o.defUri)
+        out.appendStr(",\"range\":")
+        appendLspRangeBuf(out, targetText, o.defStart, o.defEnd)
+        out.push('}')
+    }
+
+    func referencesJsonBuf(ar: *AnalysisResult, v: *vfs.Vfs, wsIdx: *ws_index.WorkspaceIndex, scratch: *mem.Arena, offset: usize, includeDecl: bool, out: *arena_util.ArenaBuf) {
+        out.push('[')
+        occOpt := ar.findOccAt(offset)
+        if occOpt == null {
+            out.push(']')
+            return
+        }
+        let target: *SymOcc = occOpt
+        let first: bool = true
+
+        // Matches in active file
+        let i: usize = 0
+        while i < ar.occs.len() {
+            o := ar.occs.get(i) as *SymOcc
+            if o.name == target.name && o.defUri == target.defUri && o.defStart == target.defStart {
+                if includeDecl || !o.isDecl {
+                    if first { first = false } else { out.push(',') }
+                    out.appendStr("{\"uri\":")
+                    out.appendJsonStr(ar.uri)
+                    out.appendStr(",\"range\":")
+                    appendLspRangeBuf(out, ar.text, o.start, o.end)
+                    out.push('}')
+                }
+            }
+            i = i + 1
+        }
+
+        // Cross-file references across workspace .sib files
+        files := v.collectWorkspaceFiles(scratch)
+        let fi: usize = 0
+        while fi < files.len() {
+            fpath := (files.get(fi) as *u8) as string
+            furi := os.toFileUri(fpath)
+            if furi != ar.uri {
+                ftxtOpt := v.readText(fpath)
+                if ftxtOpt != null {
+                    let ftxt: string = ftxtOpt
+                    otherAr := analyzeDocument(scratch, wsIdx, furi, fpath, ftxt)
+                    let oi: usize = 0
+                    while oi < otherAr.occs.len() {
+                        oo := otherAr.occs.get(oi) as *SymOcc
+                        if oo.name == target.name && oo.defUri == target.defUri && oo.defStart == target.defStart {
+                            if includeDecl || !oo.isDecl {
+                                if first { first = false } else { out.push(',') }
+                                out.appendStr("{\"uri\":")
+                                out.appendJsonStr(furi)
+                                out.appendStr(",\"range\":")
+                                appendLspRangeBuf(out, ftxt, oo.start, oo.end)
+                                out.push('}')
+                            }
+                        }
+                        oi = oi + 1
+                    }
+                }
+            }
+            fi = fi + 1
+        }
+        out.push(']')
+    }
+
+    func completionJsonBuf(ar: *AnalysisResult, wsIdx: *ws_index.WorkspaceIndex, offset: usize, out: *arena_util.ArenaBuf) {
+        out.push('[')
+        let first: bool = true
+        toks := ar.prog.tokens
+        tn := toks.len()
+
+        // Find token immediately before cursor
+        let prevTok: ?*lexer.Token = null
+        let prevPrevTok: ?*lexer.Token = null
+        let ti: usize = 0
+        while ti < tn {
+            t := toks.get(ti) as *lexer.Token
+            if t.kind == lexer.TOK_EOF || t.start >= offset {
+                break
+            }
+            prevPrevTok = prevTok
+            prevTok = t
+            ti = ti + 1
+        }
+
+        // 1. Import path completion
+        if prevTok != null {
+            let pt: *lexer.Token = prevTok
+            if pt.kind == lexer.TOK_IMPORT || (pt.kind == lexer.TOK_SLASH && prevPrevTok != null && prevPrevTok.lexeme == "std") {
+                let stdMods: [string; 7] = ["std/bytes", "std/io", "std/json", "std/list", "std/map", "std/mem", "std/os"]
+                for si in (0..7) {
+                    lbl := if pt.kind == lexer.TOK_SLASH : bytes.strSlice(stdMods[si], 4, bytes.strLen(stdMods[si])) ?: stdMods[si]
+                    appendCompletionItemBuf(out, &first, lbl, 9, stdMods[si], "Sibe standard library module")
+                }
+                out.push(']')
+                return
+            }
+        }
+
+        // 2. Dot completion: check if prevTok is '.' or prevPrevTok is '.' (typing partial member)
+        let dotReceiverOff: usize = 0
+        let isDot: bool = false
+        if prevTok != null && prevTok.kind == lexer.TOK_DOT {
+            isDot = true
+            dotReceiverOff = if prevTok.start > 0 : prevTok.start - 1 ?: 0
+        } else if prevTok != null && prevTok.kind == lexer.TOK_IDENT && prevPrevTok != null && prevPrevTok.kind == lexer.TOK_DOT {
+            isDot = true
+            dotReceiverOff = if prevPrevTok.start > 0 : prevPrevTok.start - 1 ?: 0
+        }
+
+        if isDot {
+            recOcc := ar.findOccAt(dotReceiverOff)
+            if recOcc != null {
+                let ro: *SymOcc = recOcc
+                if ro.kind == ws_index.SYM_MODULE {
+                    mOpt := wsIdx.findModuleByPkg(ro.name)
+                    if mOpt != null {
+                        let m: *ws_index.ModuleEntry = mOpt
+                        let si: usize = 0
+                        while si < m.symbols.len() {
+                            s := m.symbols.get(si) as *ws_index.WsSymbol
+                            if s.isPub && bytes.strLen(s.ownerType) == 0 {
+                                appendCompletionItemBuf(out, &first, s.name, wsKindToCompletionKind(s.kind), s.sig, s.doc)
+                            }
+                            si = si + 1
+                        }
+                    }
+                    out.push(']')
+                    return
+                }
+
+                cleanTy := unwrapOptionalStr(unwrapPointerStr(ro.typeStr))
+                pkg := extractQualPkg(cleanTy)
+                baseTy := stripQualPkg(cleanTy)
+
+                if bytes.strLen(pkg) > 0 {
+                    mOpt := wsIdx.findModuleByPkg(pkg)
+                    if mOpt != null {
+                        let m: *ws_index.ModuleEntry = mOpt
+                        let si: usize = 0
+                        while si < m.symbols.len() {
+                            s := m.symbols.get(si) as *ws_index.WsSymbol
+                            if s.ownerType == baseTy && s.isPub {
+                                appendCompletionItemBuf(out, &first, s.name, wsKindToCompletionKind(s.kind), s.sig, s.doc)
+                            }
+                            si = si + 1
+                        }
+                    }
+                }
+                localMod := wsIdx.findModuleByUri(ar.uri)
+                if localMod != null {
+                    let lm: *ws_index.ModuleEntry = localMod
+                    let si: usize = 0
+                    while si < lm.symbols.len() {
+                        s := lm.symbols.get(si) as *ws_index.WsSymbol
+                        if s.ownerType == baseTy {
+                            appendCompletionItemBuf(out, &first, s.name, wsKindToCompletionKind(s.kind), s.sig, s.doc)
+                        }
+                        si = si + 1
+                    }
+                }
+            }
+            out.push(']')
+            return
+        }
+
+        // 3. Lexical scope locals visible at offset
+        let i: usize = 0
+        while i < ar.scopeSnaps.len() {
+            sn := ar.scopeSnaps.get(i) as *ScopeSnapshot
+            if sn.cursorMin <= offset {
+                appendCompletionItemBuf(out, &first, sn.sym.name, 6, sn.typeStr, sn.sym.doc)
+            }
+            i = i + 1
+        }
+
+        // 4. Local file top-level symbols + imported module qualifiers
+        localM := wsIdx.findModuleByUri(ar.uri)
+        if localM != null {
+            let lm: *ws_index.ModuleEntry = localM
+            let si: usize = 0
+            while si < lm.symbols.len() {
+                s := lm.symbols.get(si) as *ws_index.WsSymbol
+                if bytes.strLen(s.ownerType) == 0 {
+                    appendCompletionItemBuf(out, &first, s.name, wsKindToCompletionKind(s.kind), s.sig, s.doc)
+                }
+                si = si + 1
+            }
+        }
+        let imi: usize = 0
+        while imi < ar.importedPkgs.len() {
+            imp := ar.importedPkgs.get(imi) as *parser.ImportNode
+            appendCompletionItemBuf(out, &first, imp.qualifier, 9, imp.path, "Imported module")
+            imi = imi + 1
+        }
+
+        // 5. Builtins, primitive types, and keywords
+        let builtins: [string; 9] = ["println", "print", "eprintln", "eprint", "format", "box", "sizeof", "assert", "assertEq"]
+        for bi in (0..9) {
+            appendCompletionItemBuf(out, &first, builtins[bi], 3, "builtin", "Sibe built-in")
+        }
+        let prims: [string; 15] = ["bool", "string", "void", "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f32", "f64"]
+        for pri in (0..15) {
+            appendCompletionItemBuf(out, &first, prims[pri], 25, "primitive type", "")
+        }
+        let kws: [string; 17] = ["pub", "import", "struct", "enum", "impl", "func", "let", "const", "if", "else", "while", "for", "in", "match", "return", "panic", "as"]
+        for ki in (0..17) {
+            appendCompletionItemBuf(out, &first, kws[ki], 14, "keyword", "")
+        }
+
+        out.push(']')
+    }
+
+    func semanticTokensJsonBuf(ar: *AnalysisResult, out: *arena_util.ArenaBuf) {
+        out.appendStr("{\"data\":[")
+        let first: bool = true
+        let prevLine: usize = 0
+        let prevChar: usize = 0
+
+        let i: usize = 0
+        while i < ar.occs.len() {
+            o := ar.occs.get(i) as *SymOcc
+            if o.end > o.start {
+                sPos := bytes.offsetToLspPos(ar.text, o.start)
+                ePos := bytes.offsetToLspPos(ar.text, o.end)
+                if sPos.line == ePos.line && ePos.character > sPos.character {
+                    if sPos.line > prevLine || (sPos.line == prevLine && sPos.character >= prevChar) {
+                        let tType: i64 = 8
+                        if o.kind == ws_index.SYM_MODULE { tType = 0 }
+                        else if o.kind == ws_index.SYM_STRUCT { tType = 2 }
+                        else if o.kind == ws_index.SYM_ENUM { tType = 3 }
+                        else if o.kind == ws_index.SYM_VARIANT { tType = 4 }
+                        else if o.kind == ws_index.SYM_FUNC { tType = 5 }
+                        else if o.kind == ws_index.SYM_METHOD { tType = 6 }
+                        else if o.kind == ws_index.SYM_PARAM { tType = 7 }
+                        else if o.kind == ws_index.SYM_FIELD { tType = 9 }
+                        else if o.isBorrowed || o.isMoved { tType = 12 }
+
+                        let mods: i64 = 0
+                        if o.isDecl { mods = mods | 3 }
+                        if !o.isMut && (o.kind == ws_index.SYM_CONST || o.kind == ws_index.SYM_VAR || o.kind == ws_index.SYM_PARAM) {
+                            mods = mods | 4
+                        }
+                        if o.isStd { mods = mods | 8 }
+                        if o.isBorrowed { mods = mods | 16 }
+                        if o.isMoved { mods = mods | 32 }
+                        if o.isMut { mods = mods | 64 }
+                        if o.isOpt { mods = mods | 128 }
+
+                        dLine := sPos.line - prevLine
+                        dChar := if dLine == 0 : sPos.character - prevChar ?: sPos.character
+                        tokLen := ePos.character - sPos.character
+
+                        if first { first = false } else { out.push(',') }
+                        out.appendU64(u64(dLine))
+                        out.push(',')
+                        out.appendU64(u64(dChar))
+                        out.push(',')
+                        out.appendU64(u64(tokLen))
+                        out.push(',')
+                        out.appendI64(tType)
+                        out.push(',')
+                        out.appendI64(mods)
+
+                        prevLine = sPos.line
+                        prevChar = sPos.character
+                    }
+                }
+            }
+            i = i + 1
+        }
+        out.appendStr("]}")
+    }
+
+    func inlayHintsJsonBuf(ar: *AnalysisResult, startOff: usize, endOff: usize, out: *arena_util.ArenaBuf) {
+        out.push('[')
+        let first: bool = true
+        let i: usize = 0
+        while i < ar.inlays.len() {
+            ih := ar.inlays.get(i) as *InlayItem
+            if ih.offset >= startOff && ih.offset <= endOff {
+                if first { first = false } else { out.push(',') }
+                pos := bytes.offsetToLspPos(ar.text, ih.offset)
+                out.appendStr("{\"position\":{\"line\":")
+                out.appendU64(u64(pos.line))
+                out.appendStr(",\"character\":")
+                out.appendU64(u64(pos.character))
+                out.appendStr("},\"label\":")
+                out.appendJsonStr(ih.label)
+                out.appendStr(",\"kind\":")
+                out.appendI64(i64(ih.hintKind))
+                out.push('}')
+            }
+            i = i + 1
+        }
+        out.push(']')
+    }
+
+    func codeActionJsonBuf(ar: *AnalysisResult, startOff: usize, endOff: usize, out: *arena_util.ArenaBuf) {
+        out.push('[')
+        let first: bool = true
+        let i: usize = 0
+        while i < ar.diags.len() {
+            d := ar.diags.get(i) as *lexer.DiagItem
+            if d.end >= startOff && d.start <= endOff {
+                if d.code == "W0002" {
+                    if first { first = false } else { out.push(',') }
+                    out.appendStr("{\"title\":\"Remove unnecessary trailing semicolon\",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{\"range\":")
+                    appendLspRangeBuf(out, ar.text, d.start, d.end)
+                    out.appendStr(",\"severity\":2,\"code\":\"W0002\",\"source\":\"whisker-ls\",\"message\":")
+                    out.appendJsonStr(d.message)
+                    out.appendStr("}],\"edit\":{\"changes\":{")
+                    out.appendJsonStr(ar.uri)
+                    out.appendStr(":[{\"range\":")
+                    appendLspRangeBuf(out, ar.text, d.start, d.end)
+                    out.appendStr(",\"newText\":\"\"}]}}}")
+                } else if d.code == "W0003" && d.end > d.start + 1 {
+                    let tlen: usize = bytes.strLen(ar.text)
+                    if d.end <= tlen && bytes.strByteAt(ar.text, d.start) == '(' && bytes.strByteAt(ar.text, d.end - 1) == ')' {
+                        let inner: string = bytes.strSlice(ar.text, d.start + 1, d.end - 1)
+                        if first { first = false } else { out.push(',') }
+                        out.appendStr("{\"title\":\"Remove redundant parentheses\",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{\"range\":")
+                        appendLspRangeBuf(out, ar.text, d.start, d.end)
+                        out.appendStr(",\"severity\":2,\"code\":\"W0003\",\"source\":\"whisker-ls\",\"message\":")
+                        out.appendJsonStr(d.message)
+                        out.appendStr("}],\"edit\":{\"changes\":{")
+                        out.appendJsonStr(ar.uri)
+                        out.appendStr(":[{\"range\":")
+                        appendLspRangeBuf(out, ar.text, d.start, d.end)
+                        out.appendStr(",\"newText\":")
+                        out.appendJsonStr(inner)
+                        out.appendStr("}]}}}")
+                    }
+                } else if d.code == "E0107" && bytes.strStartsWith(d.message, "undefined identifier ") {
+                    let ident: string = bytes.strSlice(d.message, 21, bytes.strLen(d.message))
+                    if ident == "atomic" || ident == "bytes" || ident == "hash" || ident == "http" || ident == "io" || ident == "json" || ident == "list" || ident == "map" || ident == "mem" || ident == "net" || ident == "os" || ident == "thread" || ident == "time" {
+                        if first { first = false } else { out.push(',') }
+                        let title: string = bytes.strConcat("Import std/", ident)
+                        let impLine: string = bytes.strConcat("import std/", bytes.strConcat(ident, "\n"))
+                        out.appendStr("{\"title\":")
+                        out.appendJsonStr(title)
+                        out.appendStr(",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{\"range\":")
+                        appendLspRangeBuf(out, ar.text, d.start, d.end)
+                        out.appendStr(",\"severity\":1,\"code\":\"E0107\",\"source\":\"whisker-ls\",\"message\":")
+                        out.appendJsonStr(d.message)
+                        out.appendStr("}],\"edit\":{\"changes\":{")
+                        out.appendJsonStr(ar.uri)
+                        out.appendStr(":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"newText\":")
+                        out.appendJsonStr(impLine)
+                        out.appendStr("}]}}}")
+                    }
+                } else if bytes.strLen(d.fixTitle) > 0 {
+                    if first { first = false } else { out.push(',') }
+                    out.appendStr("{\"title\":")
+                    out.appendJsonStr(d.fixTitle)
+                    out.appendStr(",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{\"range\":")
+                    appendLspRangeBuf(out, ar.text, d.start, d.end)
+                    out.appendStr(",\"severity\":")
+                    out.appendU64(u64(d.severity))
+                    out.appendStr(",\"code\":")
+                    out.appendJsonStr(d.code)
+                    out.appendStr(",\"source\":\"whisker-ls\",\"message\":")
+                    out.appendJsonStr(d.message)
+                    out.appendStr("}],\"edit\":{\"changes\":{")
+                    out.appendJsonStr(ar.uri)
+                    out.appendStr(":[{\"range\":")
+                    appendLspRangeBuf(out, ar.text, d.fixStart, d.fixEnd)
+                    out.appendStr(",\"newText\":")
+                    out.appendJsonStr(d.fixText)
+                    out.appendStr("}]}}}")
+                }
+            }
+            i = i + 1
+        }
+        out.push(']')
+    }
+
+    func prepareRenameJsonBuf(ar: *AnalysisResult, offset: usize, out: *arena_util.ArenaBuf) {
+        occOpt := ar.findOccAt(offset)
+        if occOpt == null {
+            out.appendStr("null")
+            return
+        }
+        let o: *SymOcc = occOpt
+        if o.isStd || bytes.strLen(o.defUri) == 0 || bytes.strStartsWith(o.defUri, "std://") || o.kind == ws_index.SYM_MODULE {
+            out.appendStr("null")
+            return
+        }
+        out.appendStr("{\"range\":")
+        appendLspRangeBuf(out, ar.text, o.start, o.end)
+        out.appendStr(",\"placeholder\":")
+        out.appendJsonStr(o.name)
+        out.push('}')
+    }
+
+    func renameJsonBuf(ar: *AnalysisResult, v: *vfs.Vfs, wsIdx: *ws_index.WorkspaceIndex, scratch: *mem.Arena, offset: usize, newName: string, out: *arena_util.ArenaBuf) {
+        occOpt := ar.findOccAt(offset)
+        if occOpt == null {
+            out.appendStr("null")
+            return
+        }
+        let target: *SymOcc = occOpt
+        if target.isStd || bytes.strLen(target.defUri) == 0 || bytes.strStartsWith(target.defUri, "std://") || target.kind == ws_index.SYM_MODULE {
+            out.appendStr("null")
+            return
+        }
+
+        out.appendStr("{\"changes\":{")
+        let firstFile: bool = true
+
+        firstFile = appendFileRenameEdits(scratch, ar, target, ar.uri, ar.text, newName, out, firstFile)
+
+        // Local variables and local constants never escape their declaring file
+        let isFileLocal: bool = target.kind == ws_index.SYM_VAR || target.kind == ws_index.SYM_PARAM || (target.kind == ws_index.SYM_CONST && target.defUri == ar.uri && !isTopLevelSymbolOcc(ar, target))
+        if !isFileLocal {
+            files := v.collectWorkspaceFiles(scratch)
+            let fi: usize = 0
+            while fi < files.len() {
+                fpath := (files.get(fi) as *u8) as string
+                furi := os.toFileUri(fpath)
+                if furi != ar.uri {
+                    ftxtOpt := v.readText(fpath)
+                    if ftxtOpt != null {
+                        let ftxt: string = ftxtOpt
+                        otherAr := analyzeDocument(scratch, wsIdx, furi, fpath, ftxt)
+                        firstFile = appendFileRenameEdits(scratch, otherAr, target, furi, ftxt, newName, out, firstFile)
+                    }
+                }
+                fi = fi + 1
+            }
+        }
+        out.appendStr("}}")
+    }
+}
+
+func isTopLevelSymbolOcc(ar: *AnalysisResult, target: *SymOcc) bool {
+    let i: usize = 0
+    while i < ar.prog.stmts.len() {
+        st := ar.prog.stmts.get(i) as *parser.StmtNode
+        if st.nameStart == target.defStart && st.name == target.name {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+func appendFileRenameEdits(scratch: *mem.Arena, curAr: *AnalysisResult, target: *SymOcc, furi: string, ftext: string, newName: string, out: *arena_util.ArenaBuf, firstFile: bool) bool {
+    seenStarts := arena_util.newArenaList(scratch, 16)
+    seenEnds := arena_util.newArenaList(scratch, 16)
+    let i: usize = 0
+    while i < curAr.occs.len() {
+        o := curAr.occs.get(i) as *SymOcc
+        if o.end > o.start && o.name == target.name && o.defUri == target.defUri && o.defStart == target.defStart {
+            let dup: bool = false
+            let si: usize = 0
+            while si < seenStarts.len() {
+                let s0: usize = seenStarts.get(si) as usize
+                let e0: usize = seenEnds.get(si) as usize
+                if o.start == s0 && o.end == e0 {
+                    dup = true
+                    break
+                }
+                si = si + 1
+            }
+            if !dup {
+                seenStarts.push(o.start as *u8)
+                seenEnds.push(o.end as *u8)
+            }
+        }
+        i = i + 1
+    }
+    if seenStarts.len() == 0 {
+        return firstFile
+    }
+    if !firstFile { out.push(',') }
+    out.appendJsonStr(furi)
+    out.appendStr(":[")
+    let ei: usize = 0
+    while ei < seenStarts.len() {
+        if ei > 0 { out.push(',') }
+        let sOff: usize = seenStarts.get(ei) as usize
+        let eOff: usize = seenEnds.get(ei) as usize
+        out.appendStr("{\"range\":")
+        appendLspRangeBuf(out, ftext, sOff, eOff)
+        out.appendStr(",\"newText\":")
+        out.appendJsonStr(newName)
+        out.push('}')
+        ei = ei + 1
+    }
+    out.push(']')
+    false
+}
+
+pub {
+    func isValidIdentName(s: string) bool {
+        let n: usize = bytes.strLen(s)
+        if n == 0 { return false }
+        let c0: u8 = bytes.strByteAt(s, 0)
+        if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') {
+            return false
+        }
+        let i: usize = 1
+        while i < n {
+            let c: u8 = bytes.strByteAt(s, i)
+            if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+                return false
+            }
+            i = i + 1
+        }
+        !(s == "pub" || s == "import" || s == "struct" || s == "enum" || s == "impl" || s == "func" ||
+          s == "let" || s == "const" || s == "if" || s == "else" || s == "while" || s == "for" ||
+          s == "in" || s == "match" || s == "return" || s == "break" || s == "continue" ||
+          s == "true" || s == "false" || s == "null" || s == "as" || s == "panic" || s == "sizeof")
+    }
+}

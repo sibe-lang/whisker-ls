@@ -1,0 +1,910 @@
+import {
+    std/bytes
+    std/io
+    std/json
+    std/mem
+    std/os
+    support/arena_util
+    support/vfs
+    analysis/ws_index
+    analysis/sema
+    syntax/fmt
+}
+
+const MAX_LSP_FRAME: usize = 16777216
+
+func cloneId(idOpt: ?*json.JsonValue) json.JsonValue {
+    if idOpt == null {
+        return json.nullVal()
+    }
+    let idPtr: *json.JsonValue = idOpt
+    if idPtr.kind == json.JSON_INT {
+        return json.intVal(idPtr.intVal)
+    }
+    if idPtr.kind == json.JSON_STRING {
+        return json.strVal(idPtr.strVal)
+    }
+    json.nullVal()
+}
+
+func appendJsonId(out: *arena_util.ArenaBuf, idOpt: ?*json.JsonValue) {
+    if idOpt == null {
+        out.appendStr("null")
+        return
+    }
+    let idPtr: *json.JsonValue = idOpt
+    if idPtr.kind == json.JSON_INT {
+        out.appendI64(idPtr.intVal)
+        return
+    }
+    if idPtr.kind == json.JSON_STRING {
+        out.appendJsonStr(idPtr.strVal)
+        return
+    }
+    out.appendStr("null")
+}
+
+func sendResponseBuf(scratch: *mem.Arena, idOpt: ?*json.JsonValue, resultBuf: *arena_util.ArenaBuf) {
+    rlen := resultBuf.len()
+    frame := arena_util.newArenaBuf(scratch, rlen + 64)
+    frame.appendStr("{\"jsonrpc\":\"2.0\",\"id\":")
+    appendJsonId(frame, idOpt)
+    frame.appendStr(",\"result\":")
+    if rlen > 0 {
+        frame.appendBuf(resultBuf)
+    } else {
+        frame.appendStr("null")
+    }
+    frame.push('}')
+    arena_util.writeLspFrameArena(scratch, frame)
+    return
+}
+
+func sendResponseRaw(scratch: *mem.Arena, idOpt: ?*json.JsonValue, rawJson: string) {
+    frame := arena_util.newArenaBuf(scratch, bytes.strLen(rawJson) + 64)
+    frame.appendStr("{\"jsonrpc\":\"2.0\",\"id\":")
+    appendJsonId(frame, idOpt)
+    frame.appendStr(",\"result\":")
+    frame.appendStr(rawJson)
+    frame.push('}')
+    arena_util.writeLspFrameArena(scratch, frame)
+    return
+}
+
+func sendError(scratch: *mem.Arena, idOpt: ?*json.JsonValue, code: i64, msg: string) {
+    frame := arena_util.newArenaBuf(scratch, bytes.strLen(msg) + 96)
+    frame.appendStr("{\"jsonrpc\":\"2.0\",\"id\":")
+    appendJsonId(frame, idOpt)
+    frame.appendStr(",\"error\":{\"code\":")
+    frame.appendI64(code)
+    frame.appendStr(",\"message\":")
+    frame.appendJsonStr(msg)
+    frame.appendStr("}}")
+    arena_util.writeLspFrameArena(scratch, frame)
+    return
+}
+
+func sendResponse(idOpt: ?*json.JsonValue, resultVal: json.JsonValue) {
+    let env: json.JsonValue = json.objectVal()
+    env.objSet("jsonrpc", json.strVal("2.0"))
+    env.objSet("id", cloneId(idOpt))
+    env.objSet("result", resultVal)
+    io.writeLspFrame(env.stringify())
+    return
+}
+
+func analyzeFreshDoc(scratch: *mem.Arena, wsIdx: *ws_index.WorkspaceIndex, doc: *vfs.VfsDoc, hasPending: bool, pendingUri: string) *sema.AnalysisResult {
+    if hasPending && pendingUri == doc.uri {
+        wsIdx.indexSource(scratch, doc.uri, doc.path, doc.text, false)
+    }
+    sema.analyzeDocument(scratch, wsIdx, doc.uri, doc.path, doc.text)
+}
+
+func getTextDocUri(params: *json.JsonValue) ?string {
+    tdOpt := params.get("textDocument")
+    if tdOpt == null {
+        return null
+    }
+    let td: *json.JsonValue = tdOpt
+    td.getStr("uri")
+}
+
+func getPosOffset(docText: string, posOpt: ?*json.JsonValue, defaultOff: usize) usize {
+    if posOpt == null {
+        return defaultOff
+    }
+    let posObj: *json.JsonValue = posOpt
+    lineOpt := posObj.getInt("line")
+    charOpt := posObj.getInt("character")
+    let line: i64 = if lineOpt != null : lineOpt ?: 0
+    let ch: i64 = if charOpt != null : charOpt ?: 0
+    if line < 0 { line = 0 }
+    if ch < 0 { ch = 0 }
+    bytes.lspPosToOffset(docText, usize(line), usize(ch))
+}
+
+func getLspOffset(docText: string, params: *json.JsonValue) usize {
+    getPosOffset(docText, params.get("position"), 0)
+}
+
+func buildInitializeResult() json.JsonValue {
+    // TextDocumentSyncOptions: Incremental (2)
+    let saveObj: json.JsonValue = json.objectVal()
+    saveObj.objSet("includeText", json.boolVal(false))
+
+    let syncObj: json.JsonValue = json.objectVal()
+    syncObj.objSet("openClose", json.boolVal(true))
+    syncObj.objSet("change", json.intVal(2))
+    syncObj.objSet("save", saveObj)
+
+    // CompletionOptions
+    let trigArr: json.JsonValue = json.arrayVal()
+    trigArr.arrPush(json.strVal("."))
+    let compObj: json.JsonValue = json.objectVal()
+    compObj.objSet("triggerCharacters", trigArr)
+    compObj.objSet("resolveProvider", json.boolVal(false))
+
+    // SemanticTokensLegend (must match sema.semanticTokensJson indices)
+    let tokTypes: json.JsonValue = json.arrayVal()
+    tokTypes.arrPush(json.strVal("namespace"))
+    tokTypes.arrPush(json.strVal("type"))
+    tokTypes.arrPush(json.strVal("struct"))
+    tokTypes.arrPush(json.strVal("enum"))
+    tokTypes.arrPush(json.strVal("enumMember"))
+    tokTypes.arrPush(json.strVal("function"))
+    tokTypes.arrPush(json.strVal("method"))
+    tokTypes.arrPush(json.strVal("parameter"))
+    tokTypes.arrPush(json.strVal("variable"))
+    tokTypes.arrPush(json.strVal("property"))
+    tokTypes.arrPush(json.strVal("keyword"))
+    tokTypes.arrPush(json.strVal("operator"))
+    tokTypes.arrPush(json.strVal("ownership"))
+
+    let tokMods: json.JsonValue = json.arrayVal()
+    tokMods.arrPush(json.strVal("declaration"))
+    tokMods.arrPush(json.strVal("definition"))
+    tokMods.arrPush(json.strVal("readonly"))
+    tokMods.arrPush(json.strVal("defaultLibrary"))
+    tokMods.arrPush(json.strVal("borrowed"))
+    tokMods.arrPush(json.strVal("moved"))
+    tokMods.arrPush(json.strVal("mutable"))
+    tokMods.arrPush(json.strVal("optional"))
+
+    let legend: json.JsonValue = json.objectVal()
+    legend.objSet("tokenTypes", tokTypes)
+    legend.objSet("tokenModifiers", tokMods)
+
+    let semObj: json.JsonValue = json.objectVal()
+    semObj.objSet("legend", legend)
+    semObj.objSet("full", json.boolVal(true))
+
+    let caps: json.JsonValue = json.objectVal()
+    caps.objSet("textDocumentSync", syncObj)
+    caps.objSet("completionProvider", compObj)
+    caps.objSet("hoverProvider", json.boolVal(true))
+    caps.objSet("definitionProvider", json.boolVal(true))
+    caps.objSet("referencesProvider", json.boolVal(true))
+    caps.objSet("documentFormattingProvider", json.boolVal(true))
+    caps.objSet("inlayHintProvider", json.boolVal(true))
+    let caKinds: json.JsonValue = json.arrayVal()
+    caKinds.arrPush(json.strVal("quickfix"))
+    let caObj: json.JsonValue = json.objectVal()
+    caObj.objSet("codeActionKinds", caKinds)
+    caps.objSet("codeActionProvider", caObj)
+    let renObj: json.JsonValue = json.objectVal()
+    renObj.objSet("prepareProvider", json.boolVal(true))
+    caps.objSet("renameProvider", renObj)
+    caps.objSet("semanticTokensProvider", semObj)
+
+    let info: json.JsonValue = json.objectVal()
+    info.objSet("name", json.strVal("whisker-ls"))
+    info.objSet("version", json.strVal("0.1.0"))
+
+    let res: json.JsonValue = json.objectVal()
+    res.objSet("capabilities", caps)
+    res.objSet("serverInfo", info)
+    res
+}
+
+struct DiagEntry {
+    pub uri: string,
+    pub publishedVer: i64,
+    pub textHash: u64
+}
+
+func findDiagEntry(diagList: *arena_util.ArenaList, uri: string) ?*DiagEntry {
+    n := diagList.len()
+    let i: usize = 0
+    while i < n {
+        de := diagList.get(i) as *DiagEntry
+        if de.uri == uri {
+            return de
+        }
+        i = i + 1
+    }
+    null
+}
+
+func getOrCreateDiagEntry(wsArena: *mem.Arena, diagList: *arena_util.ArenaList, uri: string) *DiagEntry {
+    found := findDiagEntry(diagList, uri)
+    if found != null {
+        let ex: *DiagEntry = found
+        return ex
+    }
+    de := arena_util.arenaAllocRaw(wsArena, sizeof(DiagEntry)) as *DiagEntry
+    de.uri = arena_util.arenaDupStr(wsArena, uri)
+    de.publishedVer = -1
+    de.textHash = 0
+    diagList.push(de as *u8)
+    de
+}
+
+func publishDiagnostics(scratch: *mem.Arena, wsArena: *mem.Arena, diagList: *arena_util.ArenaList, wsIdx: *ws_index.WorkspaceIndex, doc: *vfs.VfsDoc) {
+    de := getOrCreateDiagEntry(wsArena, diagList, doc.uri)
+    if doc.version > 0 && de.publishedVer > 0 && doc.version < de.publishedVer {
+        return
+    }
+    let ar: *sema.AnalysisResult = sema.analyzeDocument(scratch, wsIdx, doc.uri, doc.path, doc.text)
+    let diagBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 256)
+    ar.diagnosticsJsonBuf(diagBuf)
+    let frame: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, diagBuf.len() + bytes.strLen(doc.uri) + 128)
+    frame.appendStr("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    frame.appendJsonStr(doc.uri)
+    if doc.version >= 0 {
+        frame.appendStr(",\"version\":")
+        frame.appendI64(doc.version)
+    }
+    frame.appendStr(",\"diagnostics\":")
+    frame.appendBuf(diagBuf)
+    frame.appendStr("}}")
+    arena_util.writeLspFrameArena(scratch, frame)
+    de.publishedVer = doc.version
+    de.textHash = doc.textHash
+    return
+}
+
+func refreshOpenDependents(scratch: *mem.Arena, wsArena: *mem.Arena, diagList: *arena_util.ArenaList, v: *vfs.Vfs, wsIdx: *ws_index.WorkspaceIndex, changedDoc: *vfs.VfsDoc) {
+    modPkg := ws_index.pkgNameFromPath(scratch, changedDoc.path)
+    if bytes.strLen(modPkg) == 0 {
+        return
+    }
+    n := v.docs.len()
+    let i: usize = 0
+    while i < n {
+        other := v.docs.get(i) as *vfs.VfsDoc
+        if other.isOpen && other.uri != changedDoc.uri {
+            if bytes.strContains(other.text, modPkg) {
+                publishDiagnostics(scratch, wsArena, diagList, wsIdx, other)
+            }
+        }
+        i = i + 1
+    }
+}
+
+func flushPendingDiag(scratch: *mem.Arena, wsArena: *mem.Arena, diagList: *arena_util.ArenaList, v: *vfs.Vfs, wsIdx: *ws_index.WorkspaceIndex, pendingUri: string, pendingVer: i64) {
+    docOpt := v.findByUri(pendingUri)
+    if docOpt == null {
+        return
+    }
+    let doc: *vfs.VfsDoc = docOpt
+    if pendingVer > 0 && doc.version > 0 && doc.version < pendingVer {
+        return
+    }
+    wsIdx.indexSource(scratch, doc.uri, doc.path, doc.text, false)
+    publishDiagnostics(scratch, wsArena, diagList, wsIdx, doc)
+    refreshOpenDependents(scratch, wsArena, diagList, v, wsIdx, doc)
+}
+
+func publishDiskDiagnostics(scratch: *mem.Arena, wsArena: *mem.Arena, diagList: *arena_util.ArenaList, wsIdx: *ws_index.WorkspaceIndex, uri: string, path: string, diskText: string) {
+    de := getOrCreateDiagEntry(wsArena, diagList, uri)
+    de.publishedVer = -1
+    de.textHash = vfs.fnvHashStr(diskText)
+    let ar: *sema.AnalysisResult = sema.analyzeDocument(scratch, wsIdx, uri, path, diskText)
+    let diagBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 256)
+    ar.diagnosticsJsonBuf(diagBuf)
+    let frame: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, diagBuf.len() + bytes.strLen(uri) + 128)
+    frame.appendStr("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    frame.appendJsonStr(uri)
+    frame.appendStr(",\"diagnostics\":")
+    frame.appendBuf(diagBuf)
+    frame.appendStr("}}")
+    arena_util.writeLspFrameArena(scratch, frame)
+    return
+}
+
+func publishEmptyDiagnostics(scratch: *mem.Arena, diagList: *arena_util.ArenaList, uri: string) {
+    found := findDiagEntry(diagList, uri)
+    if found != null {
+        let de: *DiagEntry = found
+        de.publishedVer = -1
+        de.textHash = 0
+    }
+    let frame: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, bytes.strLen(uri) + 128)
+    frame.appendStr("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":")
+    frame.appendJsonStr(uri)
+    frame.appendStr(",\"diagnostics\":[]}}")
+    arena_util.writeLspFrameArena(scratch, frame)
+    return
+}
+
+func main() {
+    io.writeStderr("[whisker-ls] starting server\n")
+
+    let wsArenaVal: mem.Arena = mem.createWorkspaceArena()
+    let scratchVal: mem.Arena = mem.createScratchArena()
+    let wsArena: *mem.Arena = &wsArenaVal
+    let scratch: *mem.Arena = &scratchVal
+    let v: *vfs.Vfs = vfs.newVfs(wsArena)
+    let wsIdx: *ws_index.WorkspaceIndex = ws_index.newWorkspaceIndex(wsArena)
+    let diagList: *arena_util.ArenaList = arena_util.newArenaList(wsArena, 32)
+    let hasPending: bool = false
+    let pendingUri: string = ""
+    let pendingVer: i64 = 0
+    let coalesceCount: usize = 0
+
+    let shutdownRequested: bool = false
+
+    while true {
+        if hasPending {
+            let pollRes: i32 = io.pollStdin(40)
+            if pollRes <= 0 {
+                flushPendingDiag(scratch, wsArena, diagList, v, wsIdx, pendingUri, pendingVer)
+                hasPending = false
+                coalesceCount = 0
+                scratch.reset()
+            }
+        }
+        let frame: io.IoResult = io.readLspFrame(MAX_LSP_FRAME)
+        if !frame.ok {
+            if frame.errCode == 0 {
+                io.writeStderr("[whisker-ls] EOF on stdin, exiting\n")
+            } else {
+                io.writeStderr("[whisker-ls] frame read error, exiting\n")
+            }
+            break
+        }
+
+        let parsed: json.JsonParseResult = json.parse(frame.text)
+        if !parsed.ok || parsed.value.kind != json.JSON_OBJECT {
+            sendError(scratch, null, -32700, "Parse error: invalid JSON-RPC payload")
+            scratch.reset()
+            continue
+        }
+
+        let msg: json.JsonValue = parsed.value
+        let idOpt: ?*json.JsonValue = msg.get("id")
+        let hasId: bool = idOpt != null
+        let methodOpt: ?string = msg.getStr("method")
+        if methodOpt == null {
+            if hasId {
+                sendError(scratch, idOpt, -32600, "Invalid Request: missing method")
+            }
+            scratch.reset()
+            continue
+        }
+
+        let method: string = methodOpt
+        let paramsOpt: ?*json.JsonValue = msg.get("params")
+
+        if method == "initialize" {
+            let rootPath: string = ""
+            if paramsOpt != null {
+                let params: *json.JsonValue = paramsOpt
+                let rootUriOpt: ?string = params.getStr("rootUri")
+                if rootUriOpt != null {
+                    let rUri: string = rootUriOpt
+                    let conv: ?string = os.fromFileUri(rUri)
+                    if conv != null {
+                        rootPath = conv
+                    }
+                }
+                if bytes.strLen(rootPath) == 0 {
+                    let rootPathOpt: ?string = params.getStr("rootPath")
+                    if rootPathOpt != null {
+                        rootPath = rootPathOpt
+                    }
+                }
+            }
+            if bytes.strLen(rootPath) > 0 {
+                v.setWorkspaceRoot(rootPath)
+            }
+            wsIdx.seedBuiltins(scratch)
+            wsIdx.scanWorkspace(v, scratch)
+            sendResponse(idOpt, buildInitializeResult())
+            scratch.reset()
+            continue
+        }
+
+        if method == "initialized" {
+            io.writeStderr("[whisker-ls] initialized\n")
+            scratch.reset()
+            continue
+        }
+
+        if method == "shutdown" {
+            shutdownRequested = true
+            sendResponseRaw(scratch, idOpt, "null")
+            scratch.reset()
+            continue
+        }
+
+        if method == "exit" {
+            scratch.reset()
+            wsArena.destroy()
+            scratch.destroy()
+            os.exit(if shutdownRequested : 0 ?: 1)
+        }
+
+        if method == "textDocument/didOpen" {
+            if paramsOpt != null {
+                let params: *json.JsonValue = paramsOpt
+                tdOpt := params.get("textDocument")
+                if tdOpt != null {
+                    let td: *json.JsonValue = tdOpt
+                    uriOpt := td.getStr("uri")
+                    textOpt := td.getStr("text")
+                    verOpt := td.getInt("version")
+                    if uriOpt != null && textOpt != null {
+                        let uri: string = uriOpt
+                        let text: string = textOpt
+                        let ver: i64 = if verOpt != null : verOpt ?: 0
+                        if hasPending && pendingUri != uri {
+                            flushPendingDiag(scratch, wsArena, diagList, v, wsIdx, pendingUri, pendingVer)
+                            hasPending = false
+                            coalesceCount = 0
+                        } else if hasPending && pendingUri == uri {
+                            hasPending = false
+                            coalesceCount = 0
+                        }
+                        let doc: *vfs.VfsDoc = v.openDoc(uri, text, ver)
+                        deOpen := getOrCreateDiagEntry(wsArena, diagList, doc.uri)
+                        deOpen.publishedVer = doc.version
+                        wsIdx.indexSource(scratch, doc.uri, doc.path, doc.text, false)
+                        publishDiagnostics(scratch, wsArena, diagList, wsIdx, doc)
+                    }
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/didChange" {
+            if paramsOpt != null {
+                let params: *json.JsonValue = paramsOpt
+                tdOpt := params.get("textDocument")
+                changesOpt := params.get("contentChanges")
+                if tdOpt != null && changesOpt != null {
+                    let td: *json.JsonValue = tdOpt
+                    let changes: *json.JsonValue = changesOpt
+                    uriOpt := td.getStr("uri")
+                    verOpt := td.getInt("version")
+                    if uriOpt != null {
+                        let uri: string = uriOpt
+                        let ver: i64 = if verOpt != null : verOpt ?: 0
+                        let prevOpt: ?*vfs.VfsDoc = v.findByUri(uri)
+                        let staleChange: bool = false
+                        if prevOpt != null {
+                            let prevDoc: *vfs.VfsDoc = prevOpt
+                            if ver > 0 && prevDoc.version > 0 && ver < prevDoc.version {
+                                staleChange = true
+                            }
+                        }
+                        if !staleChange {
+                            let docOpt: ?*vfs.VfsDoc = v.applyChanges(scratch, uri, changes, ver)
+                            if docOpt != null {
+                                let doc: *vfs.VfsDoc = docOpt
+                                if hasPending && pendingUri != doc.uri {
+                                    flushPendingDiag(scratch, wsArena, diagList, v, wsIdx, pendingUri, pendingVer)
+                                    coalesceCount = 0
+                                }
+                                hasPending = true
+                                pendingUri = doc.uri
+                                pendingVer = doc.version
+                                coalesceCount = coalesceCount + 1
+                                if coalesceCount >= 8 {
+                                    flushPendingDiag(scratch, wsArena, diagList, v, wsIdx, pendingUri, pendingVer)
+                                    hasPending = false
+                                    coalesceCount = 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/didSave" {
+            if paramsOpt != null {
+                let params: *json.JsonValue = paramsOpt
+                let uriOpt: ?string = getTextDocUri(params)
+                if uriOpt != null {
+                    let uri: string = uriOpt
+                    if hasPending && pendingUri != uri {
+                        flushPendingDiag(scratch, wsArena, diagList, v, wsIdx, pendingUri, pendingVer)
+                    }
+                    hasPending = false
+                    coalesceCount = 0
+                    let textOpt: ?string = params.getStr("text")
+                    if textOpt != null {
+                        let existing: ?*vfs.VfsDoc = v.findByUri(uri)
+                        let ver: i64 = 0
+                        if existing != null {
+                            let ex: *vfs.VfsDoc = existing
+                            ver = ex.version + 1
+                        }
+                        let doc: *vfs.VfsDoc = v.openDoc(uri, textOpt, ver)
+                        wsIdx.indexSource(scratch, doc.uri, doc.path, doc.text, false)
+                        publishDiagnostics(scratch, wsArena, diagList, wsIdx, doc)
+                        refreshOpenDependents(scratch, wsArena, diagList, v, wsIdx, doc)
+                    } else {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uri)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            wsIdx.indexSource(scratch, doc.uri, doc.path, doc.text, false)
+                            publishDiagnostics(scratch, wsArena, diagList, wsIdx, doc)
+                            refreshOpenDependents(scratch, wsArena, diagList, v, wsIdx, doc)
+                        }
+                    }
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/didClose" {
+            if paramsOpt != null {
+                let params: *json.JsonValue = paramsOpt
+                let uriOpt: ?string = getTextDocUri(params)
+                if uriOpt != null {
+                    let uri: string = uriOpt
+                    if hasPending && pendingUri == uri {
+                        hasPending = false
+                        coalesceCount = 0
+                    }
+                    let closedPath: string = ""
+                    docOpt := v.findByUri(uri)
+                    if docOpt != null {
+                        let dClosed: *vfs.VfsDoc = docOpt
+                        closedPath = dClosed.path
+                    }
+                    v.closeDoc(uri)
+                    if !bytes.strStartsWith(uri, "untitled:") && bytes.strLen(closedPath) > 0 && io.fileExists(closedPath) && !os.isDir(closedPath) {
+                        diskRes := io.readFile(closedPath)
+                        if diskRes.ok {
+                            wsIdx.indexSource(scratch, uri, closedPath, diskRes.text, false)
+                            publishDiskDiagnostics(scratch, wsArena, diagList, wsIdx, uri, closedPath, diskRes.text)
+                        }
+                    } else {
+                        publishEmptyDiagnostics(scratch, diagList, uri)
+                    }
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/completion" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let off: usize = getLspOffset(doc.text, params)
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 512)
+                            ar.completionJsonBuf(wsIdx, off, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "[]")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/hover" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let off: usize = getLspOffset(doc.text, params)
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 256)
+                            ar.hoverJsonBuf(scratch, off, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "null")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/definition" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let off: usize = getLspOffset(doc.text, params)
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 128)
+                            ar.definitionJsonBuf(v, off, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "null")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/references" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let off: usize = getLspOffset(doc.text, params)
+                            let includeDecl: bool = true
+                            let ctxOpt: ?*json.JsonValue = params.get("context")
+                            if ctxOpt != null {
+                                let ctxObj: *json.JsonValue = ctxOpt
+                                let incOpt: ?bool = ctxObj.getBool("includeDeclaration")
+                                if incOpt != null {
+                                    includeDecl = incOpt
+                                }
+                            }
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 256)
+                            ar.referencesJsonBuf(v, wsIdx, scratch, off, includeDecl, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "[]")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/semanticTokens/full" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 512)
+                            ar.semanticTokensJsonBuf(outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "{\"data\":[]}")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/inlayHint" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let nLen: usize = bytes.strLen(doc.text)
+                            let startOff: usize = 0
+                            let endOff: usize = nLen
+                            let rangeOpt: ?*json.JsonValue = params.get("range")
+                            if rangeOpt != null {
+                                let rObj: *json.JsonValue = rangeOpt
+                                startOff = getPosOffset(doc.text, rObj.get("start"), 0)
+                                endOff = getPosOffset(doc.text, rObj.get("end"), nLen)
+                            }
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 256)
+                            ar.inlayHintsJsonBuf(startOff, endOff, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "[]")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/formatting" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let tabSize: i64 = 4
+                            let insertSpaces: bool = true
+                            let optsOpt: ?*json.JsonValue = params.get("options")
+                            if optsOpt != null {
+                                let optsObj: *json.JsonValue = optsOpt
+                                let tsOpt: ?i64 = optsObj.getInt("tabSize")
+                                if tsOpt != null {
+                                    tabSize = tsOpt
+                                }
+                                let isOpt: ?bool = optsObj.getBool("insertSpaces")
+                                if isOpt != null {
+                                    insertSpaces = isOpt
+                                }
+                            }
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, bytes.strLen(doc.text) + 128)
+                            fmt.formatDocumentJsonBuf(scratch, doc.text, tabSize, insertSpaces, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "[]")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/codeAction" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let nLen: usize = bytes.strLen(doc.text)
+                            let startOff: usize = 0
+                            let endOff: usize = nLen
+                            let rangeOpt: ?*json.JsonValue = params.get("range")
+                            if rangeOpt != null {
+                                let rObj: *json.JsonValue = rangeOpt
+                                startOff = getPosOffset(doc.text, rObj.get("start"), 0)
+                                endOff = getPosOffset(doc.text, rObj.get("end"), nLen)
+                            }
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 256)
+                            ar.codeActionJsonBuf(startOff, endOff, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "[]")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/prepareRename" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    if uriOpt != null {
+                        let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                        if docOpt != null {
+                            let doc: *vfs.VfsDoc = docOpt
+                            let off: usize = getLspOffset(doc.text, params)
+                            let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                            let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 128)
+                            ar.prepareRenameJsonBuf(off, outBuf)
+                            sendResponseBuf(scratch, idOpt, outBuf)
+                            handled = true
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "null")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        if method == "textDocument/rename" {
+            if hasId {
+                let handled: bool = false
+                if paramsOpt != null {
+                    let params: *json.JsonValue = paramsOpt
+                    let uriOpt: ?string = getTextDocUri(params)
+                    let newNameOpt: ?string = params.getStr("newName")
+                    if uriOpt != null && newNameOpt != null {
+                        let newName: string = newNameOpt
+                        if !sema.isValidIdentName(newName) {
+                            sendError(scratch, idOpt, -32602, "Invalid identifier for rename")
+                            handled = true
+                        } else {
+                            let docOpt: ?*vfs.VfsDoc = v.findByUri(uriOpt)
+                            if docOpt != null {
+                                let doc: *vfs.VfsDoc = docOpt
+                                let off: usize = getLspOffset(doc.text, params)
+                                let ar: *sema.AnalysisResult = analyzeFreshDoc(scratch, wsIdx, doc, hasPending, pendingUri)
+                                let outBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, 256)
+                                ar.renameJsonBuf(v, wsIdx, scratch, off, newName, outBuf)
+                                sendResponseBuf(scratch, idOpt, outBuf)
+                                handled = true
+                            }
+                        }
+                    }
+                }
+                if !handled {
+                    sendResponseRaw(scratch, idOpt, "null")
+                }
+            }
+            scratch.reset()
+            continue
+        }
+
+        // Ignore $/ notifications, return MethodNotFound for unknown requests
+        if hasId {
+            sendError(scratch, idOpt, -32601, "Method not found")
+        }
+        scratch.reset()
+    }
+
+    wsArena.destroy()
+    scratch.destroy()
+}

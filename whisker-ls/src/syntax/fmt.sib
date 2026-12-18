@@ -1,0 +1,597 @@
+import {
+    std/bytes
+    std/json
+    std/mem
+    support/arena_util
+}
+
+func isSpaceOrTab(b: u8) bool {
+    b == u8(32) || b == u8(9)
+}
+
+func isIdentOrNumByte(b: u8) bool {
+    (b >= u8(48) && b <= u8(57)) ||
+    (b >= u8(65) && b <= u8(90)) ||
+    (b >= u8(97) && b <= u8(122)) ||
+    b == u8(95)
+}
+
+func isAlnumOrCloseByte(b: u8) bool {
+    isIdentOrNumByte(b) || b == u8(41) || b == u8(93) || b == u8(34) || b == u8(39)
+}
+
+func appendSpaces(buf: *arena_util.ArenaBuf, count: usize) {
+    let i: usize = 0
+    while i < count {
+        buf.push(u8(32))
+        i = i + 1
+    }
+}
+
+func appendIndent(buf: *arena_util.ArenaBuf, level: i64, tabSize: i64, insertSpaces: bool) {
+    if level <= 0 {
+        return
+    }
+    let li: i64 = 0
+    while li < level {
+        if insertSpaces {
+            let ts: usize = if tabSize > 0 : usize(tabSize) ?: usize(4)
+            appendSpaces(buf, ts)
+        } else {
+            buf.push(u8(9))
+        }
+        li = li + 1
+    }
+}
+
+func ensureSpaceBefore(buf: *arena_util.ArenaBuf) {
+    let lb: i32 = buf.lastByte()
+    if lb < 0 {
+        return
+    }
+    let last: u8 = u8(lb)
+    if last != u8(32) && last != u8(9) {
+        buf.push(u8(32))
+    }
+}
+
+struct LineScan {
+    leadingCloses: i64,
+    netDelta: i64,
+    endsInBlockComment: bool
+}
+
+func scanLine(line: string, startsInBlock: bool) LineScan {
+    let n: usize = bytes.strLen(line)
+    let lp: *u8 = __str_to_ptr(line)
+    let inBlock: bool = startsInBlock
+    let inStr: bool = false
+    let inChar: bool = false
+    let esc: bool = false
+    let leadingCloses: i64 = 0
+    let seenNonClose: bool = false
+    let netDelta: i64 = 0
+
+    let i: usize = 0
+    while i < n {
+        let ch: u8 = lp[i]
+        let next: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+
+        if inBlock {
+            if ch == u8(42) && next == u8(47) {
+                inBlock = false
+                i = i + 2
+                continue
+            }
+            i = i + 1
+            continue
+        }
+
+        if inStr {
+            if esc {
+                esc = false
+            } else if ch == u8(92) {
+                esc = true
+            } else if ch == u8(34) {
+                inStr = false
+            }
+            i = i + 1
+            continue
+        }
+
+        if inChar {
+            if esc {
+                esc = false
+            } else if ch == u8(92) {
+                esc = true
+            } else if ch == u8(39) {
+                inChar = false
+            }
+            i = i + 1
+            continue
+        }
+
+        if isSpaceOrTab(ch) {
+            i = i + 1
+            continue
+        }
+
+        // Line comment //
+        if ch == u8(47) && next == u8(47) {
+            break
+        }
+
+        // Block comment start /*
+        if ch == u8(47) && next == u8(42) {
+            inBlock = true
+            seenNonClose = true
+            i = i + 2
+            continue
+        }
+
+        if ch == u8(34) {
+            inStr = true
+            seenNonClose = true
+            i = i + 1
+            continue
+        }
+
+        if ch == u8(39) {
+            inChar = true
+            seenNonClose = true
+            i = i + 1
+            continue
+        }
+
+        if ch == u8(123) || ch == u8(91) || ch == u8(40) {
+            netDelta = netDelta + 1
+            seenNonClose = true
+        } else if ch == u8(125) || ch == u8(93) || ch == u8(41) {
+            netDelta = netDelta - 1
+            if !seenNonClose {
+                leadingCloses = leadingCloses + 1
+            }
+        } else {
+            seenNonClose = true
+        }
+
+        i = i + 1
+    }
+
+    LineScan {
+        leadingCloses: leadingCloses,
+        netDelta: netDelta,
+        endsInBlockComment: inBlock
+    }
+}
+
+func normalizeCodeLine(scratch: *mem.Arena, line: string) string {
+    let n: usize = bytes.strLen(line)
+    if n == 0 {
+        return ""
+    }
+
+    let lp: *u8 = __str_to_ptr(line)
+    let out: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, n + 16)
+    let inStr: bool = false
+    let inChar: bool = false
+    let esc: bool = false
+    let i: usize = 0
+
+    while i < n {
+        let ch: u8 = lp[i]
+        let next: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+
+        if inStr {
+            out.push(ch)
+            if esc {
+                esc = false
+            } else if ch == u8(92) {
+                esc = true
+            } else if ch == u8(34) {
+                inStr = false
+            }
+            i = i + 1
+            continue
+        }
+
+        if inChar {
+            out.push(ch)
+            if esc {
+                esc = false
+            } else if ch == u8(92) {
+                esc = true
+            } else if ch == u8(39) {
+                inChar = false
+            }
+            i = i + 1
+            continue
+        }
+
+        // Line comment: preserve rest verbatim, ensuring single space before if preceded by code
+        if ch == u8(47) && next == u8(47) {
+            if out.len() > 0 {
+                ensureSpaceBefore(out)
+            }
+            while i < n {
+                out.push(lp[i])
+                i = i + 1
+            }
+            break
+        }
+
+        // Inline block comment /* ... */: preserve verbatim
+        if ch == u8(47) && next == u8(42) {
+            out.push(ch)
+            out.push(next)
+            i = i + 2
+            while i < n {
+                let bch: u8 = lp[i]
+                let bnxt: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+                out.push(bch)
+                if bch == u8(42) && bnxt == u8(47) {
+                    out.push(bnxt)
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            continue
+        }
+
+        if ch == u8(34) {
+            inStr = true
+            out.push(ch)
+            i = i + 1
+            continue
+        }
+
+        if ch == u8(39) {
+            inChar = true
+            out.push(ch)
+            i = i + 1
+            continue
+        }
+
+        // Collapse whitespace runs outside strings/comments to single space
+        if isSpaceOrTab(ch) {
+            ensureSpaceBefore(out)
+            while i < n && isSpaceOrTab(lp[i]) {
+                i = i + 1
+            }
+            continue
+        }
+
+        // Three-char ':==' constant short-declaration operator
+        if ch == u8(58) && next == u8(61) && i + 2 < n && lp[i + 2] == u8(61) {
+            if out.len() > 0 {
+                ensureSpaceBefore(out)
+            }
+            out.push(u8(58))
+            out.push(u8(61))
+            out.push(u8(61))
+            i = i + 3
+            while i < n && isSpaceOrTab(lp[i]) {
+                i = i + 1
+            }
+            if i < n {
+                out.push(u8(32))
+            }
+            continue
+        }
+
+        // Two-char operators: ==, !=, <=, >=, &&, ||, :=, ?:, =>
+        let isTwoOp: bool = (ch == u8(61) && next == u8(61)) ||
+                            (ch == u8(33) && next == u8(61)) ||
+                            (ch == u8(60) && next == u8(61)) ||
+                            (ch == u8(62) && next == u8(61)) ||
+                            (ch == u8(38) && next == u8(38)) ||
+                            (ch == u8(124) && next == u8(124)) ||
+                            (ch == u8(58) && next == u8(61)) ||
+                            (ch == u8(63) && next == u8(58)) ||
+                            (ch == u8(61) && next == u8(62))
+        if isTwoOp {
+            if out.len() > 0 {
+                ensureSpaceBefore(out)
+            }
+            out.push(ch)
+            out.push(next)
+            i = i + 2
+            while i < n && isSpaceOrTab(lp[i]) {
+                i = i + 1
+            }
+            if i < n {
+                out.push(u8(32))
+            }
+            continue
+        }
+
+        // Single '=' assignment
+        if ch == u8(61) {
+            if out.len() > 0 {
+                ensureSpaceBefore(out)
+            }
+            out.push(ch)
+            i = i + 1
+            while i < n && isSpaceOrTab(lp[i]) {
+                i = i + 1
+            }
+            if i < n {
+                out.push(u8(32))
+            }
+            continue
+        }
+
+        // Binary ',' -> ", "
+        if ch == u8(44) {
+            // Trim space immediately before comma
+            if out.lastByte() == 32 {
+                out.pop()
+            }
+            out.push(ch)
+            i = i + 1
+            while i < n && isSpaceOrTab(lp[i]) {
+                i = i + 1
+            }
+            if i < n && lp[i] != u8(41) && lp[i] != u8(93) && lp[i] != u8(125) {
+                out.push(u8(32))
+            }
+            continue
+        }
+
+        // Type annotation ':' (when not preceded by space unless ternary ': ')
+        if ch == u8(58) {
+            out.push(ch)
+            i = i + 1
+            while i < n && isSpaceOrTab(lp[i]) {
+                i = i + 1
+            }
+            if i < n {
+                out.push(u8(32))
+            }
+            continue
+        }
+
+        // Space before '{' when attached to identifier / ')' / ']'
+        if ch == u8(123) {
+            let lb: i32 = out.lastByte()
+            if lb >= 0 {
+                let prev: u8 = u8(lb)
+                if isAlnumOrCloseByte(prev) {
+                    out.push(u8(32))
+                }
+            }
+            out.push(ch)
+            i = i + 1
+            continue
+        }
+
+        out.push(ch)
+        i = i + 1
+    }
+
+    // Trim any trailing spaces
+    while out.lastByte() == 32 || out.lastByte() == 9 {
+        out.pop()
+    }
+
+    stripTrailingSemi(scratch, out.toString())
+}
+
+func findTrailingLineComment(line: string) usize {
+    let n: usize = bytes.strLen(line)
+    let lp: *u8 = __str_to_ptr(line)
+    let inStr: bool = false
+    let inChar: bool = false
+    let esc: bool = false
+    let inBlock: bool = false
+    let i: usize = 0
+    while i < n {
+        let ch: u8 = lp[i]
+        let next: u8 = if i + 1 < n : lp[i + 1] ?: u8(0)
+        if inBlock {
+            if ch == u8(42) && next == u8(47) {
+                inBlock = false
+                i = i + 2
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        if inStr {
+            if esc { esc = false }
+            else if ch == u8(92) { esc = true }
+            else if ch == u8(34) { inStr = false }
+            i = i + 1
+            continue
+        }
+        if inChar {
+            if esc { esc = false }
+            else if ch == u8(92) { esc = true }
+            else if ch == u8(39) { inChar = false }
+            i = i + 1
+            continue
+        }
+        if ch == u8(47) && next == u8(47) {
+            return i
+        }
+        if ch == u8(47) && next == u8(42) {
+            inBlock = true
+            i = i + 2
+            continue
+        }
+        if ch == u8(34) { inStr = true }
+        else if ch == u8(39) { inChar = true }
+        i = i + 1
+    }
+    n
+}
+
+func stripTrailingSemi(scratch: *mem.Arena, line: string) string {
+    let n: usize = bytes.strLen(line)
+    let lp: *u8 = __str_to_ptr(line)
+    let commentOff: usize = findTrailingLineComment(line)
+    let codeEnd: usize = commentOff
+    while codeEnd > 0 && isSpaceOrTab(lp[codeEnd - 1]) {
+        codeEnd = codeEnd - 1
+    }
+    if codeEnd == 0 || lp[codeEnd - 1] != u8(59) {
+        return line
+    }
+    while codeEnd > 0 && (lp[codeEnd - 1] == u8(59) || isSpaceOrTab(lp[codeEnd - 1])) {
+        codeEnd = codeEnd - 1
+    }
+    let prefix: string = arena_util.arenaSlice(scratch, line, 0, codeEnd)
+    if commentOff < n {
+        let rest: string = arena_util.arenaSlice(scratch, line, commentOff, n)
+        if codeEnd > 0 {
+            return arena_util.arenaConcat(scratch, prefix, arena_util.arenaConcat(scratch, " ", rest))
+        }
+        return rest
+    }
+    prefix
+}
+
+pub func formatSibeText(scratch: *mem.Arena, text: string, tabSize: i64, insertSpaces: bool) string {
+    let n: usize = bytes.strLen(text)
+    if n == 0 {
+        return ""
+    }
+
+    let useCrlf: bool = bytes.strContains(text, "\r\n")
+    let tp: *u8 = __str_to_ptr(text)
+    let outLines: *arena_util.ArenaList = arena_util.newArenaList(scratch, 64)
+    let indentLevel: i64 = 0
+    let inBlockComment: bool = false
+    let consecutiveBlank: i64 = 0
+
+    let pos: usize = 0
+    while pos <= n {
+        let lineStart: usize = pos
+        while pos < n && tp[pos] != u8(10) {
+            pos = pos + 1
+        }
+        let lineEnd: usize = pos
+        if lineEnd > lineStart && tp[lineEnd - 1] == u8(13) {
+            lineEnd = lineEnd - 1
+        }
+
+        // Trim trailing spaces/tabs
+        while lineEnd > lineStart && isSpaceOrTab(tp[lineEnd - 1]) {
+            lineEnd = lineEnd - 1
+        }
+
+        let trimmedEnd: string = arena_util.arenaSlice(scratch, text, lineStart, lineEnd)
+
+        // Advance past '\n' (or exit after final line)
+        let hadNewline: bool = pos < n
+        pos = pos + 1
+
+        // Strip leading spaces/tabs to test blankness
+        let leadOff: usize = 0
+        let tLen: usize = bytes.strLen(trimmedEnd)
+        let tep: *u8 = __str_to_ptr(trimmedEnd)
+        while leadOff < tLen && isSpaceOrTab(tep[leadOff]) {
+            leadOff = leadOff + 1
+        }
+
+        if leadOff == tLen {
+            if consecutiveBlank == 0 && outLines.len() > 0 {
+                let emptyPtr: *u8 = arena_util.arenaDupStr(scratch, "") as *u8
+                outLines.push(emptyPtr)
+            }
+            consecutiveBlank = consecutiveBlank + 1
+            if !hadNewline {
+                break
+            }
+            continue
+        }
+        consecutiveBlank = 0
+
+        if inBlockComment {
+            let scan: LineScan = scanLine(trimmedEnd, true)
+            inBlockComment = scan.endsInBlockComment
+            outLines.push(trimmedEnd as *u8)
+            if !hadNewline {
+                break
+            }
+            continue
+        }
+
+        let stripped: string = arena_util.arenaSlice(scratch, trimmedEnd, leadOff, tLen)
+        let norm: string = normalizeCodeLine(scratch, stripped)
+        let scan: LineScan = scanLine(norm, false)
+
+        let lineIndent: i64 = indentLevel - scan.leadingCloses
+        if lineIndent < 0 {
+            lineIndent = 0
+        }
+
+        let lineBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, bytes.strLen(norm) + 32)
+        appendIndent(lineBuf, lineIndent, tabSize, insertSpaces)
+        lineBuf.appendStr(norm)
+        let formattedLine: string = lineBuf.toString()
+        outLines.push(formattedLine as *u8)
+
+        indentLevel = indentLevel + scan.netDelta
+        if indentLevel < 0 {
+            indentLevel = 0
+        }
+        inBlockComment = scan.endsInBlockComment
+
+        if !hadNewline {
+            break
+        }
+    }
+
+    // Drop trailing empty lines
+    while outLines.len() > 0 {
+        let p: *u8 = outLines.get(outLines.len() - 1)
+        if p[0] == u8(0) {
+            outLines.pop()
+        } else {
+            break
+        }
+    }
+
+    if outLines.len() == 0 {
+        return ""
+    }
+
+    let finalBuf: *arena_util.ArenaBuf = arena_util.newArenaBuf(scratch, n + 64)
+    let li: usize = 0
+    while li < outLines.len() {
+        let p: *u8 = outLines.get(li)
+        // Compute cstr len safely via loop (all pushed strings are NUL-terminated arena strings)
+        let slen: usize = 0
+        while p[slen] != u8(0) {
+            slen = slen + 1
+        }
+        if slen > 0 {
+            finalBuf.appendRaw(p, slen)
+        }
+        if useCrlf {
+            finalBuf.push(u8(13))
+        }
+        finalBuf.push(u8(10))
+        li = li + 1
+    }
+
+    finalBuf.toString()
+}
+
+pub func formatDocumentJsonBuf(scratch: *mem.Arena, text: string, tabSize: i64, insertSpaces: bool, out: *arena_util.ArenaBuf) {
+    let formatted: string = formatSibeText(scratch, text, tabSize, insertSpaces)
+    if formatted == text {
+        out.appendStr("[]")
+        return
+    }
+    let endPos: bytes.LspPos = bytes.offsetToLspPos(text, bytes.strLen(text))
+    out.appendStr("[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":")
+    out.appendU64(u64(endPos.line))
+    out.appendStr(",\"character\":")
+    out.appendU64(u64(endPos.character))
+    out.appendStr("}},\"newText\":")
+    out.appendJsonStr(formatted)
+    out.appendStr("}]")
+}

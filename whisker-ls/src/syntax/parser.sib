@@ -1,0 +1,2344 @@
+import {
+    std/bytes
+    std/mem
+    support/arena_util
+    syntax/lexer
+}
+
+pub {
+    // Type kinds
+    const TY_NAMED: i32 = 1
+    const TY_OPTIONAL: i32 = 2
+    const TY_POINTER: i32 = 3
+    const TY_ARRAY: i32 = 4
+    const TY_FUNC: i32 = 5
+
+    // Expression kinds
+    const EXPR_IDENT: i32 = 1
+    const EXPR_INT: i32 = 2
+    const EXPR_FLOAT: i32 = 3
+    const EXPR_STRING: i32 = 4
+    const EXPR_CHAR: i32 = 5
+    const EXPR_BOOL: i32 = 6
+    const EXPR_NULL: i32 = 7
+    const EXPR_PREFIX: i32 = 8
+    const EXPR_INFIX: i32 = 9
+    const EXPR_RANGE: i32 = 10
+    const EXPR_CALL: i32 = 11
+    const EXPR_FIELD: i32 = 12
+    const EXPR_INDEX: i32 = 13
+    const EXPR_CAST: i32 = 14
+    const EXPR_SIZEOF: i32 = 15
+    const EXPR_ARRAY: i32 = 16
+    const EXPR_STRUCT_LIT: i32 = 17
+    const EXPR_IF: i32 = 18
+    const EXPR_MATCH: i32 = 19
+    const EXPR_PANIC: i32 = 20
+    const EXPR_FUNC: i32 = 21
+
+    // Statement kinds
+    const STMT_BLOCK: i32 = 1
+    const STMT_LET: i32 = 2
+    const STMT_ASSIGN: i32 = 3
+    const STMT_RETURN: i32 = 4
+    const STMT_IF: i32 = 5
+    const STMT_WHILE: i32 = 6
+    const STMT_FOR: i32 = 7
+    const STMT_BREAK: i32 = 8
+    const STMT_CONTINUE: i32 = 9
+    const STMT_EXPR: i32 = 10
+    const STMT_SEMI: i32 = 11
+
+    struct TypeNode {
+        pub kind: i32,
+        pub pkg: string,
+        pub name: string,
+        pub elem: ?*TypeNode,
+        pub args: ?*arena_util.ArenaList,
+        pub arrSize: i64,
+        pub start: usize,
+        pub end: usize
+    }
+
+    struct ExprNode {
+        pub kind: i32,
+        pub text: string,
+        pub op: string,
+        pub argName: string,
+        pub start: usize,
+        pub end: usize,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub left: ?*ExprNode,
+        pub right: ?*ExprNode,
+        pub cond: ?*ExprNode,
+        pub ty: ?*TypeNode,
+        pub args: ?*arena_util.ArenaList,
+        pub fnDecl: ?*FuncDecl
+    }
+
+    struct FieldInitNode {
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub val: ?*ExprNode
+    }
+
+    struct MatchArmNode {
+        pub isWildcard: bool,
+        pub enumName: string,
+        pub variantName: string,
+        pub binds: *arena_util.ArenaList,
+        pub patLit: ?*ExprNode,
+        pub body: ?*StmtNode,
+        pub start: usize,
+        pub end: usize
+    }
+
+    struct MatchBind {
+        pub name: string,
+        pub start: usize,
+        pub end: usize
+    }
+
+    struct StmtNode {
+        pub kind: i32,
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub start: usize,
+        pub end: usize,
+        pub isMut: bool,
+        pub isConst: bool,
+        pub isPub: bool,
+        pub isShort: bool,
+        pub hasSemi: bool,
+        pub semiStart: usize,
+        pub semiEnd: usize,
+        pub doc: string,
+        pub ty: ?*TypeNode,
+        pub expr: ?*ExprNode,
+        pub target: ?*ExprNode,
+        pub thenStmt: ?*StmtNode,
+        pub elseStmt: ?*StmtNode,
+        pub stmts: ?*arena_util.ArenaList
+    }
+
+    struct ImportNode {
+        pub path: string,
+        pub qualifier: string,
+        pub start: usize,
+        pub end: usize,
+        pub hasSemi: bool,
+        pub semiStart: usize,
+        pub semiEnd: usize
+    }
+
+    struct FieldDecl {
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub ty: ?*TypeNode,
+        pub defaultVal: ?*ExprNode,
+        pub isPub: bool,
+        pub isConst: bool,
+        pub doc: string
+    }
+
+    struct ParamDecl {
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub ty: ?*TypeNode,
+        pub defaultVal: ?*ExprNode
+    }
+
+    struct FuncDecl {
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub params: *arena_util.ArenaList,
+        pub retTy: ?*TypeNode,
+        pub body: ?*StmtNode,
+        pub isPub: bool,
+        pub isExtern: bool,
+        pub externAbi: string,
+        pub isTest: bool,
+        pub isMethod: bool,
+        pub implType: string,
+        pub doc: string,
+        pub start: usize,
+        pub end: usize,
+        pub testStart: usize,
+        pub testEnd: usize
+    }
+
+    struct StructDecl {
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub fields: *arena_util.ArenaList,
+        pub isPub: bool,
+        pub doc: string,
+        pub start: usize,
+        pub end: usize
+    }
+
+    struct EnumVariant {
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub tupleTypes: *arena_util.ArenaList,
+        pub fields: *arena_util.ArenaList
+    }
+
+    struct EnumDecl {
+        pub name: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub variants: *arena_util.ArenaList,
+        pub isPub: bool,
+        pub doc: string,
+        pub start: usize,
+        pub end: usize
+    }
+
+    struct ImplDecl {
+        pub typeName: string,
+        pub nameStart: usize,
+        pub nameEnd: usize,
+        pub methods: *arena_util.ArenaList,
+        pub isPub: bool,
+        pub start: usize,
+        pub end: usize
+    }
+
+    struct Program {
+        pub imports: *arena_util.ArenaList,
+        pub structs: *arena_util.ArenaList,
+        pub enums: *arena_util.ArenaList,
+        pub impls: *arena_util.ArenaList,
+        pub funcs: *arena_util.ArenaList,
+        pub stmts: *arena_util.ArenaList,
+        pub diags: *arena_util.ArenaList,
+        pub tokens: *arena_util.ArenaList
+    }
+}
+
+const PREC_LOWEST: i32 = 1
+const PREC_RANGE: i32 = 2
+const PREC_OR: i32 = 3
+const PREC_AND: i32 = 4
+const PREC_EQUALS: i32 = 5
+const PREC_CMP: i32 = 6
+const PREC_BITOR: i32 = 7
+const PREC_BITXOR: i32 = 8
+const PREC_BITAND: i32 = 9
+const PREC_SHIFT: i32 = 10
+const PREC_SUM: i32 = 11
+const PREC_PROD: i32 = 12
+const PREC_CAST: i32 = 13
+const PREC_PREFIX: i32 = 14
+const PREC_CALL: i32 = 15
+
+func tokenPrec(kind: i32) i32 {
+    if kind == lexer.TOK_DOTDOT { return PREC_RANGE }
+    if kind == lexer.TOK_OR { return PREC_OR }
+    if kind == lexer.TOK_AND { return PREC_AND }
+    if kind == lexer.TOK_EQ || kind == lexer.TOK_NOT_EQ { return PREC_EQUALS }
+    if kind == lexer.TOK_LT || kind == lexer.TOK_GT || kind == lexer.TOK_LTE || kind == lexer.TOK_GTE { return PREC_CMP }
+    if kind == lexer.TOK_PIPE { return PREC_BITOR }
+    if kind == lexer.TOK_CARET { return PREC_BITXOR }
+    if kind == lexer.TOK_AMPERSAND { return PREC_BITAND }
+    if kind == lexer.TOK_SHL || kind == lexer.TOK_SHR { return PREC_SHIFT }
+    if kind == lexer.TOK_PLUS || kind == lexer.TOK_MINUS { return PREC_SUM }
+    if kind == lexer.TOK_ASTERISK || kind == lexer.TOK_SLASH || kind == lexer.TOK_PERCENT { return PREC_PROD }
+    if kind == lexer.TOK_AS { return PREC_CAST }
+    if kind == lexer.TOK_LPAREN || kind == lexer.TOK_DOT || kind == lexer.TOK_LBRACKET { return PREC_CALL }
+    PREC_LOWEST
+}
+
+const MAX_PARSE_DEPTH: usize = 256
+
+struct Parser {
+    arena: *mem.Arena,
+    tokens: *arena_util.ArenaList,
+    diags: *arena_util.ArenaList,
+    idx: usize,
+    allowStructLit: bool,
+    depth: usize,
+    lastGroupedExpr: ?*ExprNode,
+    lastParenStart: usize,
+    lastParenEnd: usize
+}
+
+func makeDeclFixStr(a: *mem.Arena, p1: string, p2: string, p3: string) string {
+    b := arena_util.newArenaBuf(a, 64)
+    b.appendStr(p1)
+    b.appendStr(p2)
+    b.appendStr(p3)
+    b.toString()
+}
+
+impl Parser {
+    func cur(p: *Parser) *lexer.Token {
+        n := p.tokens.len()
+        if p.idx >= n {
+            return p.tokens.get(n - 1) as *lexer.Token
+        }
+        p.tokens.get(p.idx) as *lexer.Token
+    }
+
+    func peek(p: *Parser) *lexer.Token {
+        n := p.tokens.len()
+        if p.idx + 1 >= n {
+            return p.tokens.get(n - 1) as *lexer.Token
+        }
+        p.tokens.get(p.idx + 1) as *lexer.Token
+    }
+
+    func advance(p: *Parser) *lexer.Token {
+        t := p.cur()
+        n := p.tokens.len()
+        if p.idx + 1 < n {
+            p.idx = p.idx + 1
+        }
+        t
+    }
+
+    func atKind(p: *Parser, kind: i32) bool {
+        p.cur().kind == kind
+    }
+
+    func peekKind(p: *Parser, kind: i32) bool {
+        p.peek().kind == kind
+    }
+
+    func addErrFix(p: *Parser, start: usize, end: usize, code: string, msg: string, fixTitle: string, fixStart: usize, fixEnd: usize, fixText: string) {
+        d := arena_util.arenaAllocRaw(p.arena, sizeof(lexer.DiagItem)) as *lexer.DiagItem
+        d.start = start
+        d.end = if end > start : end ?: start + 1
+        d.severity = lexer.SEV_ERROR
+        d.code = code
+        d.message = msg
+        d.fixTitle = fixTitle
+        d.fixStart = fixStart
+        d.fixEnd = fixEnd
+        d.fixText = fixText
+        p.diags.push(d as *u8)
+    }
+
+    func addErr(p: *Parser, tok: *lexer.Token, code: string, msg: string) {
+        p.addErrFix(tok.start, tok.end, code, msg, "", 0, 0, "")
+    }
+
+    func addWarn(p: *Parser, start: usize, end: usize, code: string, msg: string) {
+        d := arena_util.arenaAllocRaw(p.arena, sizeof(lexer.DiagItem)) as *lexer.DiagItem
+        d.start = start
+        d.end = if end > start : end ?: start + 1
+        d.severity = lexer.SEV_WARNING
+        d.code = code
+        d.message = msg
+        p.diags.push(d as *u8)
+    }
+
+    func parseCondExpr(p: *Parser) ?*ExprNode {
+        p.lastGroupedExpr = null
+        prevAllow := p.allowStructLit
+        p.allowStructLit = false
+        cond := p.parseExpr(PREC_LOWEST)
+        p.allowStructLit = prevAllow
+        if cond != null && p.lastGroupedExpr != null {
+            let lg: *ExprNode = p.lastGroupedExpr
+            let ce: *ExprNode = cond
+            if lg == ce {
+                p.addWarn(p.lastParenStart, p.lastParenEnd, "W0003", "unnecessary parentheses around condition; remove the outer parentheses")
+            }
+        }
+        p.lastGroupedExpr = null
+        cond
+    }
+
+    func syncTop(p: *Parser, stopRBrace: bool) {
+        while !p.atKind(lexer.TOK_EOF) {
+            k := p.cur().kind
+            if stopRBrace && k == lexer.TOK_RBRACE {
+                return
+            }
+            if k == lexer.TOK_IMPORT || k == lexer.TOK_PUB || k == lexer.TOK_STRUCT ||
+               k == lexer.TOK_ENUM || k == lexer.TOK_IMPL || k == lexer.TOK_FUNC ||
+               k == lexer.TOK_LET || k == lexer.TOK_CONST || k == lexer.TOK_EXTERN || k == lexer.TOK_AT {
+                return
+            }
+            p.advance()
+        }
+    }
+
+    func syncStmt(p: *Parser) {
+        while !p.atKind(lexer.TOK_EOF) {
+            k := p.cur().kind
+            if k == lexer.TOK_RBRACE || k == lexer.TOK_LET || k == lexer.TOK_CONST ||
+               k == lexer.TOK_RETURN || k == lexer.TOK_IF || k == lexer.TOK_WHILE ||
+               k == lexer.TOK_FOR || k == lexer.TOK_BREAK || k == lexer.TOK_CONTINUE ||
+               k == lexer.TOK_FUNC || k == lexer.TOK_STRUCT || k == lexer.TOK_ENUM ||
+               k == lexer.TOK_IMPL {
+                return
+            }
+            if k == lexer.TOK_SEMICOLON {
+                p.advance()
+                return
+            }
+            p.advance()
+        }
+    }
+
+    func isTypeStart(p: *Parser) bool {
+        k := p.cur().kind
+        k == lexer.TOK_QUESTION || k == lexer.TOK_ASTERISK || k == lexer.TOK_LBRACKET || k == lexer.TOK_IDENT || (k == lexer.TOK_FUNC && p.peekKind(lexer.TOK_LPAREN))
+    }
+
+    func parseType(p: *Parser) ?*TypeNode {
+        if p.depth >= MAX_PARSE_DEPTH {
+            p.addErr(p.cur(), "E0010", "maximum type nesting depth exceeded")
+            p.advance()
+            return null
+        }
+        p.depth = p.depth + 1
+        tok := p.cur()
+        if tok.kind == lexer.TOK_QUESTION {
+            p.advance()
+            el := p.parseType()
+            p.depth = p.depth - 1
+            tn := arena_util.arenaAllocRaw(p.arena, sizeof(TypeNode)) as *TypeNode
+            tn.kind = TY_OPTIONAL
+            tn.elem = el
+            tn.start = tok.start
+            tn.end = if el != null : el.end ?: tok.end
+            return tn
+        }
+        if tok.kind == lexer.TOK_ASTERISK {
+            p.advance()
+            el := p.parseType()
+            p.depth = p.depth - 1
+            tn := arena_util.arenaAllocRaw(p.arena, sizeof(TypeNode)) as *TypeNode
+            tn.kind = TY_POINTER
+            tn.elem = el
+            tn.start = tok.start
+            tn.end = if el != null : el.end ?: tok.end
+            return tn
+        }
+        if tok.kind == lexer.TOK_LBRACKET {
+            p.advance()
+            el := p.parseType()
+            if !p.atKind(lexer.TOK_SEMICOLON) {
+                p.addErr(p.cur(), "E0010", "expected ';' in array type [T; N]")
+            } else {
+                p.advance()
+            }
+            let sz: i64 = 0
+            if p.atKind(lexer.TOK_INT) {
+                parsed := bytes.parseI64(p.cur().lexeme)
+                if parsed != null {
+                    sz = parsed
+                }
+                p.advance()
+            } else {
+                p.addErr(p.cur(), "E0010", "expected array length integer")
+            }
+            let endOff: usize = p.cur().end
+            if !p.atKind(lexer.TOK_RBRACKET) {
+                p.addErr(p.cur(), "E0010", "expected ']' closing array type")
+            } else {
+                p.advance()
+            }
+            p.depth = p.depth - 1
+            tn := arena_util.arenaAllocRaw(p.arena, sizeof(TypeNode)) as *TypeNode
+            tn.kind = TY_ARRAY
+            tn.elem = el
+            tn.arrSize = sz
+            tn.start = tok.start
+            tn.end = endOff
+            return tn
+        }
+        if tok.kind == lexer.TOK_FUNC {
+            p.advance()
+            ptypes := arena_util.newArenaList(p.arena, 4)
+            if p.atKind(lexer.TOK_LPAREN) {
+                p.advance()
+                while !p.atKind(lexer.TOK_RPAREN) && !p.atKind(lexer.TOK_EOF) {
+                    bp := p.idx
+                    if p.atKind(lexer.TOK_IDENT) && p.peekKind(lexer.TOK_COLON) {
+                        p.advance()
+                        p.advance()
+                    }
+                    pt := p.parseType()
+                    if pt != null {
+                        let ptp: *TypeNode = pt
+                        ptypes.push(ptp as *u8)
+                    }
+                    if p.atKind(lexer.TOK_COMMA) {
+                        p.advance()
+                    } else {
+                        break
+                    }
+                    if p.idx == bp { p.advance() }
+                }
+                if p.atKind(lexer.TOK_RPAREN) { p.advance() }
+                else { p.addErr(p.cur(), "E0010", "expected ')' closing function type") }
+            } else {
+                p.addErr(p.cur(), "E0010", "expected '(' in function type")
+            }
+            let retTy: ?*TypeNode = null
+            if p.isTypeStart() {
+                retTy = p.parseType()
+            }
+            p.depth = p.depth - 1
+            tn := arena_util.arenaAllocRaw(p.arena, sizeof(TypeNode)) as *TypeNode
+            tn.kind = TY_FUNC
+            tn.args = ptypes
+            tn.elem = retTy
+            tn.start = tok.start
+            tn.end = p.cur().start
+            return tn
+        }
+        if tok.kind == lexer.TOK_IDENT {
+            p.advance()
+            let pkg: string = ""
+            let name: string = tok.lexeme
+            let endOff: usize = tok.end
+            if p.atKind(lexer.TOK_DOT) && p.peekKind(lexer.TOK_IDENT) {
+                p.advance()
+                nt := p.advance()
+                pkg = name
+                name = nt.lexeme
+                endOff = nt.end
+            }
+            p.depth = p.depth - 1
+            tn := arena_util.arenaAllocRaw(p.arena, sizeof(TypeNode)) as *TypeNode
+            tn.kind = TY_NAMED
+            tn.pkg = pkg
+            tn.name = name
+            tn.start = tok.start
+            tn.end = endOff
+            return tn
+        }
+        p.depth = p.depth - 1
+        p.addErr(tok, "E0010", "expected type expression")
+        null
+    }
+
+    func parseImportPath(p: *Parser) ?*ImportNode {
+        tok := p.cur()
+        if tok.kind == lexer.TOK_STRING {
+            p.addErr(tok, "E0011", "import paths must not use double quotes (write e.g. import std/io)")
+            p.advance()
+            return null
+        }
+        if tok.kind != lexer.TOK_IDENT && tok.kind != lexer.TOK_INT {
+            p.addErr(tok, "E0011", "expected unquoted import path")
+            return null
+        }
+        buf := arena_util.newArenaBuf(p.arena, 32)
+        pathLine := tok.line
+        buf.appendStr(tok.lexeme)
+        let lastQual: string = tok.lexeme
+        let endOff: usize = tok.end
+        p.advance()
+
+        while p.cur().line == pathLine && (p.atKind(lexer.TOK_SLASH) || p.atKind(lexer.TOK_MINUS) || p.atKind(lexer.TOK_DOT)) {
+            sep := p.advance()
+            buf.appendStr(sep.lexeme)
+            if p.cur().line != pathLine || (!p.atKind(lexer.TOK_IDENT) && !p.atKind(lexer.TOK_INT)) {
+                p.addErr(p.cur(), "E0011", "expected path segment after separator in import")
+                break
+            }
+            seg := p.advance()
+            buf.appendStr(seg.lexeme)
+            if sep.kind == lexer.TOK_SLASH {
+                lastQual = seg.lexeme
+            } else {
+                lastQual = arena_util.arenaConcat(p.arena, lastQual, arena_util.arenaConcat(p.arena, sep.lexeme, seg.lexeme))
+            }
+            endOff = seg.end
+        }
+        imp := arena_util.arenaAllocRaw(p.arena, sizeof(ImportNode)) as *ImportNode
+        imp.path = buf.toString()
+        imp.qualifier = lastQual
+        imp.start = tok.start
+        imp.end = endOff
+        imp
+    }
+
+    func parseImportStmt(p: *Parser, prog: *Program) {
+        p.advance() // 'import'
+        let lastImp: ?*ImportNode = null
+        if p.atKind(lexer.TOK_LBRACE) {
+            p.advance()
+            while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                if p.atKind(lexer.TOK_SEMICOLON) {
+                    st := p.makeSemiStmt(p.advance())
+                    prog.stmts.push(st as *u8)
+                    continue
+                }
+                before := p.idx
+                imp := p.parseImportPath()
+                if imp != null {
+                    prog.imports.push(imp as *u8)
+                }
+                if p.idx == before {
+                    p.advance()
+                }
+            }
+            if p.atKind(lexer.TOK_RBRACE) {
+                p.advance()
+            } else {
+                p.addErr(p.cur(), "E0011", "unclosed import { ... } block")
+            }
+        } else {
+            imp := p.parseImportPath()
+            if imp != null {
+                lastImp = imp
+                prog.imports.push(imp as *u8)
+            }
+        }
+        if p.atKind(lexer.TOK_SEMICOLON) {
+            semiTok := p.advance()
+            if lastImp != null {
+                let li: *ImportNode = lastImp
+                li.hasSemi = true
+                li.semiStart = semiTok.start
+                li.semiEnd = semiTok.end
+            } else {
+                st := p.makeSemiStmt(semiTok)
+                prog.stmts.push(st as *u8)
+            }
+        }
+    }
+
+    func parseFieldDecl(p: *Parser) ?*FieldDecl {
+        tok := p.cur()
+        let isPub: bool = false
+        let doc: string = tok.doc
+        if p.atKind(lexer.TOK_PUB) {
+            isPub = true
+            p.advance()
+        }
+        let isConst: bool = false
+        if p.atKind(lexer.TOK_CONST) {
+            isConst = true
+            p.advance()
+        } else if p.atKind(lexer.TOK_LET) {
+            p.advance()
+        }
+        if !p.atKind(lexer.TOK_IDENT) {
+            p.addErr(p.cur(), "E0012", "expected field name")
+            return null
+        }
+        nt := p.advance()
+        if bytes.strLen(doc) == 0 {
+            doc = nt.doc
+        }
+        if !p.atKind(lexer.TOK_COLON) {
+            p.addErr(p.cur(), "E0012", "expected ':' after field name")
+            return null
+        }
+        p.advance()
+        ty := p.parseType()
+        let defVal: ?*ExprNode = null
+        if p.atKind(lexer.TOK_ASSIGN_SINGLE) {
+            p.advance()
+            defVal = p.parseExpr(PREC_LOWEST)
+        }
+        fd := arena_util.arenaAllocRaw(p.arena, sizeof(FieldDecl)) as *FieldDecl
+        fd.name = nt.lexeme
+        fd.nameStart = nt.start
+        fd.nameEnd = nt.end
+        fd.ty = ty
+        fd.defaultVal = defVal
+        fd.isPub = isPub
+        fd.isConst = isConst
+        fd.doc = doc
+        fd
+    }
+
+    func parseStructDecl(p: *Parser, isPub: bool, doc: string) *StructDecl {
+        stTok := p.advance() // 'struct'
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: stTok.doc
+        sd := arena_util.arenaAllocRaw(p.arena, sizeof(StructDecl)) as *StructDecl
+        sd.fields = arena_util.newArenaList(p.arena, 8)
+        sd.isPub = isPub
+        sd.doc = useDoc
+        sd.start = stTok.start
+
+        if !p.atKind(lexer.TOK_IDENT) {
+            p.addErr(p.cur(), "E0012", "expected struct name after 'struct'")
+            sd.name = ""
+            sd.end = stTok.end
+            return sd
+        }
+        nt := p.advance()
+        sd.name = nt.lexeme
+        sd.nameStart = nt.start
+        sd.nameEnd = nt.end
+        sd.end = nt.end
+
+        if !p.atKind(lexer.TOK_LBRACE) {
+            p.addErr(p.cur(), "E0012", "expected '{' after struct name")
+            return sd
+        }
+        p.advance()
+        while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            if p.atKind(lexer.TOK_COMMA) || p.atKind(lexer.TOK_SEMICOLON) {
+                p.advance()
+                continue
+            }
+            if p.atKind(lexer.TOK_FUNC) || p.atKind(lexer.TOK_STRUCT) || p.atKind(lexer.TOK_ENUM) || p.atKind(lexer.TOK_IMPL) {
+                break
+            }
+            fd := p.parseFieldDecl()
+            if fd != null {
+                sd.fields.push(fd as *u8)
+            } else {
+                while !p.atKind(lexer.TOK_COMMA) && !p.atKind(lexer.TOK_SEMICOLON) && !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                    p.advance()
+                }
+            }
+            if p.atKind(lexer.TOK_COMMA) || p.atKind(lexer.TOK_SEMICOLON) {
+                p.advance()
+            }
+            if p.idx == before {
+                p.advance()
+            }
+        }
+        if p.atKind(lexer.TOK_RBRACE) {
+            rb := p.advance()
+            sd.end = rb.end
+        } else {
+            p.addErr(p.cur(), "E0012", "unclosed struct declaration")
+            sd.end = p.cur().end
+        }
+        sd
+    }
+
+    func parseEnumDecl(p: *Parser, isPub: bool, doc: string) *EnumDecl {
+        enTok := p.advance() // 'enum'
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: enTok.doc
+        ed := arena_util.arenaAllocRaw(p.arena, sizeof(EnumDecl)) as *EnumDecl
+        ed.variants = arena_util.newArenaList(p.arena, 8)
+        ed.isPub = isPub
+        ed.doc = useDoc
+        ed.start = enTok.start
+
+        if !p.atKind(lexer.TOK_IDENT) {
+            p.addErr(p.cur(), "E0013", "expected enum name after 'enum'")
+            ed.end = enTok.end
+            return ed
+        }
+        nt := p.advance()
+        ed.name = nt.lexeme
+        ed.nameStart = nt.start
+        ed.nameEnd = nt.end
+        ed.end = nt.end
+
+        if !p.atKind(lexer.TOK_LBRACE) {
+            p.addErr(p.cur(), "E0013", "expected '{' after enum name")
+            return ed
+        }
+        p.advance()
+        while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            if p.atKind(lexer.TOK_COMMA) || p.atKind(lexer.TOK_SEMICOLON) {
+                p.advance()
+                continue
+            }
+            if !p.atKind(lexer.TOK_IDENT) {
+                p.addErr(p.cur(), "E0013", "expected enum variant name")
+                p.advance()
+                continue
+            }
+            vt := p.advance()
+            ev := arena_util.arenaAllocRaw(p.arena, sizeof(EnumVariant)) as *EnumVariant
+            ev.name = vt.lexeme
+            ev.nameStart = vt.start
+            ev.nameEnd = vt.end
+            ev.tupleTypes = arena_util.newArenaList(p.arena, 4)
+            ev.fields = arena_util.newArenaList(p.arena, 4)
+
+            if p.atKind(lexer.TOK_LPAREN) {
+                p.advance()
+                while !p.atKind(lexer.TOK_RPAREN) && !p.atKind(lexer.TOK_EOF) {
+                    ty := p.parseType()
+                    if ty != null {
+                        ev.tupleTypes.push(ty as *u8)
+                    }
+                    if p.atKind(lexer.TOK_COMMA) {
+                        p.advance()
+                    } else if !p.atKind(lexer.TOK_RPAREN) {
+                        p.addErr(p.cur(), "E0013", "expected ',' or ')' in tuple variant")
+                        break
+                    }
+                }
+                if p.atKind(lexer.TOK_RPAREN) {
+                    p.advance()
+                }
+            } else if p.atKind(lexer.TOK_LBRACE) {
+                p.advance()
+                while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                    if p.atKind(lexer.TOK_COMMA) || p.atKind(lexer.TOK_SEMICOLON) {
+                        p.advance()
+                        continue
+                    }
+                    fd := p.parseFieldDecl()
+                    if fd != null {
+                        ev.fields.push(fd as *u8)
+                    } else {
+                        break
+                    }
+                }
+                if p.atKind(lexer.TOK_RBRACE) {
+                    p.advance()
+                }
+            }
+            ed.variants.push(ev as *u8)
+            if p.idx == before {
+                p.advance()
+            }
+        }
+        if p.atKind(lexer.TOK_RBRACE) {
+            rb := p.advance()
+            ed.end = rb.end
+        } else {
+            p.addErr(p.cur(), "E0013", "unclosed enum declaration")
+            ed.end = p.cur().end
+        }
+        ed
+    }
+
+    func parseFuncDecl(p: *Parser, isPub: bool, isMethod: bool, implType: string, doc: string) *FuncDecl {
+        fnTok := p.advance() // 'func'
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: fnTok.doc
+        fn := arena_util.arenaAllocRaw(p.arena, sizeof(FuncDecl)) as *FuncDecl
+        fn.params = arena_util.newArenaList(p.arena, 4)
+        fn.isPub = isPub
+        fn.isMethod = isMethod
+        fn.implType = implType
+        fn.doc = useDoc
+        fn.start = fnTok.start
+
+        if !p.atKind(lexer.TOK_IDENT) {
+            p.addErr(p.cur(), "E0014", "expected function name after 'func'")
+            fn.end = fnTok.end
+            return fn
+        }
+        nt := p.advance()
+        fn.name = nt.lexeme
+        fn.nameStart = nt.start
+        fn.nameEnd = nt.end
+        fn.end = nt.end
+
+        if p.atKind(lexer.TOK_LPAREN) {
+            p.advance()
+            while !p.atKind(lexer.TOK_RPAREN) && !p.atKind(lexer.TOK_EOF) {
+                before := p.idx
+                if p.atKind(lexer.TOK_COMMA) {
+                    p.advance()
+                    continue
+                }
+                if p.atKind(lexer.TOK_LBRACE) {
+                    p.addErr(p.cur(), "E0014", "unclosed parameter list")
+                    break
+                }
+                if !p.atKind(lexer.TOK_IDENT) {
+                    p.addErr(p.cur(), "E0014", "expected parameter name")
+                    p.advance()
+                    continue
+                }
+                pt := p.advance()
+                let pty: ?*TypeNode = null
+                if p.atKind(lexer.TOK_COLON) {
+                    p.advance()
+                    pty = p.parseType()
+                } else {
+                    p.addErr(p.cur(), "E0014", "expected ':' after parameter name")
+                }
+                let defVal: ?*ExprNode = null
+                if p.atKind(lexer.TOK_ASSIGN_SINGLE) {
+                    p.advance()
+                    defVal = p.parseExpr(PREC_LOWEST)
+                }
+                pd := arena_util.arenaAllocRaw(p.arena, sizeof(ParamDecl)) as *ParamDecl
+                pd.name = pt.lexeme
+                pd.nameStart = pt.start
+                pd.nameEnd = pt.end
+                pd.ty = pty
+                pd.defaultVal = defVal
+                fn.params.push(pd as *u8)
+                if p.atKind(lexer.TOK_COMMA) {
+                    p.advance()
+                }
+                if p.idx == before {
+                    p.advance()
+                }
+            }
+            if p.atKind(lexer.TOK_RPAREN) {
+                rp := p.advance()
+                fn.end = rp.end
+            }
+        } else {
+            p.addErr(p.cur(), "E0014", "expected '(' after function name")
+        }
+
+        if p.atKind(lexer.TOK_MINUS) && p.peekKind(lexer.TOK_GT) {
+            p.addErr(p.cur(), "E0014", "unexpected '->' in function signature; write return type directly after ')'")
+            p.advance()
+            p.advance()
+            if p.isTypeStart() {
+                fn.retTy = p.parseType()
+            }
+        } else if !p.atKind(lexer.TOK_LBRACE) && p.isTypeStart() {
+            fn.retTy = p.parseType()
+        }
+
+        if p.atKind(lexer.TOK_LBRACE) {
+            body := p.parseBlockStmt()
+            fn.body = body
+            fn.end = body.end
+        } else {
+            p.addErr(p.cur(), "E0014", "expected '{' to start function body")
+        }
+        fn
+    }
+
+    func parseExternFuncDecl(p: *Parser, isPub: bool, abi: string, doc: string) *FuncDecl {
+        fnTok := p.advance() // 'func'
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: fnTok.doc
+        fn := arena_util.arenaAllocRaw(p.arena, sizeof(FuncDecl)) as *FuncDecl
+        fn.params = arena_util.newArenaList(p.arena, 4)
+        fn.isPub = isPub
+        fn.isExtern = true
+        fn.externAbi = abi
+        fn.doc = useDoc
+        fn.start = fnTok.start
+
+        if !p.atKind(lexer.TOK_IDENT) {
+            p.addErr(p.cur(), "E0014", "expected function name after 'func'")
+            fn.end = fnTok.end
+            return fn
+        }
+        nt := p.advance()
+        fn.name = nt.lexeme
+        fn.nameStart = nt.start
+        fn.nameEnd = nt.end
+        fn.end = nt.end
+
+        if p.atKind(lexer.TOK_LPAREN) {
+            p.advance()
+            while !p.atKind(lexer.TOK_RPAREN) && !p.atKind(lexer.TOK_EOF) {
+                before := p.idx
+                if p.atKind(lexer.TOK_COMMA) {
+                    p.advance()
+                    continue
+                }
+                if !p.atKind(lexer.TOK_IDENT) {
+                    p.addErr(p.cur(), "E0014", "expected parameter name")
+                    p.advance()
+                    continue
+                }
+                pt := p.advance()
+                let pty: ?*TypeNode = null
+                if p.atKind(lexer.TOK_COLON) {
+                    p.advance()
+                    pty = p.parseType()
+                } else {
+                    p.addErr(p.cur(), "E0014", "expected ':' after parameter name")
+                }
+                let defVal: ?*ExprNode = null
+                if p.atKind(lexer.TOK_ASSIGN_SINGLE) {
+                    p.advance()
+                    defVal = p.parseExpr(PREC_LOWEST)
+                }
+                pd := arena_util.arenaAllocRaw(p.arena, sizeof(ParamDecl)) as *ParamDecl
+                pd.name = pt.lexeme
+                pd.nameStart = pt.start
+                pd.nameEnd = pt.end
+                pd.ty = pty
+                pd.defaultVal = defVal
+                fn.params.push(pd as *u8)
+                if p.atKind(lexer.TOK_COMMA) {
+                    p.advance()
+                }
+                if p.idx == before {
+                    p.advance()
+                }
+            }
+            if p.atKind(lexer.TOK_RPAREN) {
+                rp := p.advance()
+                fn.end = rp.end
+            }
+        } else {
+            p.addErr(p.cur(), "E0014", "expected '(' after function name")
+        }
+
+        if !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) && p.isTypeStart() {
+            if !(p.atKind(lexer.TOK_IDENT) && (p.peekKind(lexer.TOK_ASSIGN) || p.peekKind(lexer.TOK_CONST_ASSIGN))) {
+                ty := p.parseType()
+                fn.retTy = ty
+                if ty != null { fn.end = ty.end }
+            }
+        }
+        if p.atKind(lexer.TOK_LBRACE) {
+            p.addErr(p.cur(), "E0014", "extern function cannot have a body")
+            _ := p.parseBlockStmt()
+        }
+        if p.atKind(lexer.TOK_SEMICOLON) {
+            p.advance()
+        }
+        fn
+    }
+
+    func parseExternDecl(p: *Parser, prog: *Program, isPub: bool, doc: string) {
+        p.advance() // 'extern'
+        let abi: string = "C"
+        if p.atKind(lexer.TOK_STRING) {
+            st := p.advance()
+            rawAbi := st.lexeme
+            if rawAbi == "\"C\"" || rawAbi == "C" {
+                abi = "C"
+            } else {
+                abi = rawAbi
+                p.addErr(st, "E0026", "unsupported extern ABI (only \"C\" is supported)")
+            }
+        } else {
+            p.addErr(p.cur(), "E0026", "expected ABI string after 'extern'")
+        }
+        if p.atKind(lexer.TOK_LBRACE) {
+            p.advance()
+            while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                bp := p.idx
+                if p.atKind(lexer.TOK_SEMICOLON) {
+                    p.advance()
+                    continue
+                }
+                let itemPub: bool = isPub
+                let itemDoc: string = doc
+                if bytes.strLen(p.cur().doc) > 0 {
+                    itemDoc = p.cur().doc
+                }
+                if p.atKind(lexer.TOK_PUB) {
+                    pt := p.advance()
+                    itemPub = true
+                    if bytes.strLen(pt.doc) > 0 { itemDoc = pt.doc }
+                }
+                if p.atKind(lexer.TOK_FUNC) {
+                    prog.funcs.push(p.parseExternFuncDecl(itemPub, abi, itemDoc) as *u8)
+                } else {
+                    p.addErr(p.cur(), "E0026", "expected 'func' inside extern block")
+                    if p.idx == bp { p.advance() }
+                }
+            }
+            if p.atKind(lexer.TOK_RBRACE) {
+                p.advance()
+            } else {
+                p.addErr(p.cur(), "E0026", "unclosed 'extern' block")
+            }
+            return
+        }
+        if p.atKind(lexer.TOK_FUNC) {
+            prog.funcs.push(p.parseExternFuncDecl(isPub, abi, doc) as *u8)
+            return
+        }
+        p.addErr(p.cur(), "E0026", "expected 'func' or '{' after extern ABI")
+    }
+
+    func parseImplDecl(p: *Parser, defaultPub: bool) *ImplDecl {
+        imTok := p.advance() // 'impl'
+        im := arena_util.arenaAllocRaw(p.arena, sizeof(ImplDecl)) as *ImplDecl
+        im.methods = arena_util.newArenaList(p.arena, 8)
+        im.isPub = defaultPub
+        im.start = imTok.start
+
+        if !p.atKind(lexer.TOK_IDENT) {
+            p.addErr(p.cur(), "E0015", "expected type name after 'impl'")
+            im.end = imTok.end
+            return im
+        }
+        nt := p.advance()
+        im.typeName = nt.lexeme
+        im.nameStart = nt.start
+        im.nameEnd = nt.end
+        im.end = nt.end
+
+        if !p.atKind(lexer.TOK_LBRACE) {
+            p.addErr(p.cur(), "E0015", "expected '{' after impl type name")
+            return im
+        }
+        p.advance()
+        while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            if p.atKind(lexer.TOK_SEMICOLON) {
+                p.advance()
+                continue
+            }
+            let mPub: bool = defaultPub
+            let doc: string = ""
+            if p.atKind(lexer.TOK_PUB) {
+                pubTok := p.advance()
+                mPub = true
+                doc = pubTok.doc
+            }
+            if p.atKind(lexer.TOK_FUNC) {
+                m := p.parseFuncDecl(mPub, true, im.typeName, doc)
+                im.methods.push(m as *u8)
+            } else {
+                p.addErr(p.cur(), "E0015", "expected 'func' inside impl block")
+                p.advance()
+            }
+            if p.idx == before {
+                p.advance()
+            }
+        }
+        if p.atKind(lexer.TOK_RBRACE) {
+            rb := p.advance()
+            im.end = rb.end
+        } else {
+            p.addErr(p.cur(), "E0015", "unclosed impl block")
+            im.end = p.cur().end
+        }
+        im
+    }
+
+    func parseBlockStmt(p: *Parser) *StmtNode {
+        lb := p.advance() // '{'
+        if p.depth >= MAX_PARSE_DEPTH {
+            p.addErr(lb, "E0016", "maximum block nesting depth exceeded")
+            p.syncTop(true)
+            blk := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            blk.kind = STMT_BLOCK
+            blk.start = lb.start
+            blk.end = p.cur().end
+            blk.stmts = arena_util.newArenaList(p.arena, 1)
+            return blk
+        }
+        p.depth = p.depth + 1
+        stmts := arena_util.newArenaList(p.arena, 16)
+        while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            if p.atKind(lexer.TOK_SEMICOLON) {
+                st := p.makeSemiStmt(p.advance())
+                stmts.push(st as *u8)
+                continue
+            }
+            st := p.parseStatement()
+            if st != null {
+                stmts.push(st as *u8)
+            }
+            if p.idx == before {
+                p.syncStmt()
+                if p.idx == before && !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                    p.advance()
+                }
+            }
+        }
+        let endOff: usize = p.cur().end
+        if p.atKind(lexer.TOK_RBRACE) {
+            rb := p.advance()
+            endOff = rb.end
+        } else {
+            p.addErr(p.cur(), "E0016", "unclosed '{' block")
+        }
+        blk := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        blk.kind = STMT_BLOCK
+        blk.start = lb.start
+        blk.end = endOff
+        blk.stmts = stmts
+        p.depth = p.depth - 1
+        blk
+    }
+
+    func makeSemiStmt(p: *Parser, semiTok: *lexer.Token) *StmtNode {
+        st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        st.kind = STMT_SEMI
+        st.start = semiTok.start
+        st.end = semiTok.end
+        st.hasSemi = true
+        st.semiStart = semiTok.start
+        st.semiEnd = semiTok.end
+        st
+    }
+
+    func consumeStmtSemicolon(p: *Parser, st: *StmtNode) {
+        if p.atKind(lexer.TOK_SEMICOLON) {
+            semiTok := p.advance()
+            st.hasSemi = true
+            st.semiStart = semiTok.start
+            st.semiEnd = semiTok.end
+        }
+    }
+
+    func parseLetOrConstStmt(p: *Parser, isPub: bool, doc: string) ?*StmtNode {
+        kw := p.advance() // 'let' or 'const'
+        isMut := kw.kind == lexer.TOK_LET
+        shortOp := if isMut : ":=" ?: ":=="
+        let useDoc: string = if bytes.strLen(doc) > 0 : doc ?: kw.doc
+        if !p.atKind(lexer.TOK_IDENT) {
+            p.addErr(p.cur(), "E0017", "expected variable name")
+            return null
+        }
+        nt := p.advance()
+        let ty: ?*TypeNode = null
+        let val: ?*ExprNode = null
+        let endOff: usize = nt.end
+        let skipInit: bool = false
+        if p.atKind(lexer.TOK_COLON) {
+            p.advance()
+            if p.isTypeStart() {
+                ty = p.parseType()
+            } else {
+                p.addErr(p.cur(), "E0017", "expected type after ':'")
+            }
+        } else if p.atKind(lexer.TOK_ASSIGN) || p.atKind(lexer.TOK_CONST_ASSIGN) {
+            op := p.advance()
+            msg := makeDeclFixStr(p.arena, "hybrid '", makeDeclFixStr(p.arena, kw.lexeme, " ", nt.lexeme), makeDeclFixStr(p.arena, " ", op.lexeme, " ...' is not allowed; use 'let/const x: T = ...' or 'x := / :== ...'"))
+            repl := makeDeclFixStr(p.arena, nt.lexeme, " ", shortOp)
+            ftitle := makeDeclFixStr(p.arena, "Convert to '", repl, "'")
+            p.addErrFix(kw.start, op.end, "E0017", msg, ftitle, kw.start, op.end, repl)
+            val = p.parseExpr(PREC_LOWEST)
+            if val != null {
+                endOff = val.end
+            }
+            skipInit = true
+        } else if p.atKind(lexer.TOK_ASSIGN_SINGLE) {
+            eqTok := p.advance()
+            msg := makeDeclFixStr(p.arena, "expected ': Type' in '", kw.lexeme, " ...' declaration; use explicit type or ':=' / ':=='")
+            repl := makeDeclFixStr(p.arena, nt.lexeme, " ", shortOp)
+            ftitle := makeDeclFixStr(p.arena, "Convert to '", repl, "'")
+            p.addErrFix(kw.start, eqTok.end, "E0017", msg, ftitle, kw.start, eqTok.end, repl)
+            val = p.parseExpr(PREC_LOWEST)
+            if val != null {
+                endOff = val.end
+            }
+            skipInit = true
+        } else {
+            p.addErr(p.cur(), "E0017", "expected ': Type' in declaration")
+        }
+
+        if !skipInit {
+            if p.atKind(lexer.TOK_ASSIGN_SINGLE) {
+                p.advance()
+                val = p.parseExpr(PREC_LOWEST)
+                if val != null {
+                    endOff = val.end
+                }
+            } else if p.atKind(lexer.TOK_ASSIGN) || p.atKind(lexer.TOK_CONST_ASSIGN) {
+                op := p.advance()
+                ftitle := makeDeclFixStr(p.arena, "Replace '", op.lexeme, "' with '='")
+                p.addErrFix(op.start, op.end, "E0017", "expected '=' after explicit type in declaration", ftitle, op.start, op.end, "=")
+                val = p.parseExpr(PREC_LOWEST)
+                if val != null {
+                    endOff = val.end
+                }
+            } else if ty != null {
+                p.addErr(p.cur(), "E0017", "expected '=' initializer in declaration")
+            }
+        }
+        st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        st.kind = STMT_LET
+        st.name = nt.lexeme
+        st.nameStart = nt.start
+        st.nameEnd = nt.end
+        st.start = kw.start
+        st.end = endOff
+        st.isMut = isMut
+        st.isConst = !isMut
+        st.isPub = isPub
+        st.isShort = false
+        st.doc = useDoc
+        st.ty = ty
+        st.expr = val
+        p.consumeStmtSemicolon(st)
+        st
+    }
+
+    func parseShortVarDecl(p: *Parser, isPub: bool, doc: string) *StmtNode {
+        nt := p.advance()
+        op := p.advance() // := or :==
+        isMut := op.kind == lexer.TOK_ASSIGN
+        val := p.parseExpr(PREC_LOWEST)
+        endOff := if val != null : val.end ?: op.end
+        st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        st.kind = STMT_LET
+        st.name = nt.lexeme
+        st.nameStart = nt.start
+        st.nameEnd = nt.end
+        st.start = nt.start
+        st.end = endOff
+        st.isMut = isMut
+        st.isConst = !isMut
+        st.isPub = isPub
+        st.isShort = true
+        st.doc = if bytes.strLen(doc) > 0 : doc ?: nt.doc
+        st.expr = val
+        p.consumeStmtSemicolon(st)
+        st
+    }
+
+    func parseIfStmt(p: *Parser) *StmtNode {
+        ifTok := p.advance()
+        cond := p.parseCondExpr()
+
+        let thenStmt: ?*StmtNode = null
+        let endOff: usize = if cond != null : cond.end ?: ifTok.end
+        if p.atKind(lexer.TOK_COLON) {
+            p.advance()
+            if p.atKind(lexer.TOK_LBRACE) {
+                thenStmt = p.parseBlockStmt()
+            } else {
+                let isKwStmt: bool = p.atKind(lexer.TOK_RETURN) || p.atKind(lexer.TOK_BREAK) || p.atKind(lexer.TOK_CONTINUE) || p.atKind(lexer.TOK_LET) || p.atKind(lexer.TOK_CONST) || p.atKind(lexer.TOK_WHILE) || p.atKind(lexer.TOK_FOR)
+                if !isKwStmt {
+                    savedIdx := p.idx
+                    savedDiags := p.diags.len()
+                    thenExpr := p.parseExpr(PREC_LOWEST)
+                    if thenExpr != null && (p.atKind(lexer.TOK_ELVIS) || p.atKind(lexer.TOK_QUESTION)) {
+                        p.advance()
+                        elseExpr := p.parseExpr(PREC_LOWEST)
+                        if elseExpr != null {
+                            endOff = elseExpr.end
+                        } else {
+                            endOff = thenExpr.end
+                        }
+                        if p.atKind(lexer.TOK_QUESTION) {
+                            p.advance()
+                            fbExpr := p.parseExpr(PREC_LOWEST)
+                            if fbExpr != null {
+                                endOff = fbExpr.end
+                            }
+                        }
+                        ifExpr := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                        ifExpr.kind = EXPR_IF
+                        ifExpr.start = ifTok.start
+                        ifExpr.end = endOff
+                        ifExpr.cond = cond
+                        ifExpr.left = thenExpr
+                        ifExpr.right = elseExpr
+
+                        exprSt := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+                        exprSt.kind = STMT_EXPR
+                        exprSt.start = ifTok.start
+                        exprSt.end = endOff
+                        exprSt.expr = ifExpr
+                        p.consumeStmtSemicolon(exprSt)
+                        return exprSt
+                    }
+                    p.idx = savedIdx
+                    while p.diags.len() > savedDiags {
+                        p.diags.pop()
+                    }
+                }
+                thenStmt = p.parseStatement()
+            }
+        } else if p.atKind(lexer.TOK_LBRACE) {
+            thenStmt = p.parseBlockStmt()
+        } else {
+            p.addErr(p.cur(), "E0018", "expected '{' or ':' after if condition")
+        }
+        if thenStmt != null {
+            endOff = thenStmt.end
+        }
+        let elseStmt: ?*StmtNode = null
+        if p.atKind(lexer.TOK_ELSE) {
+            p.advance()
+            if p.atKind(lexer.TOK_IF) {
+                elseStmt = p.parseIfStmt()
+            } else if p.atKind(lexer.TOK_LBRACE) {
+                elseStmt = p.parseBlockStmt()
+            } else {
+                elseStmt = p.parseStatement()
+            }
+            if elseStmt != null {
+                endOff = elseStmt.end
+            }
+        }
+        st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        st.kind = STMT_IF
+        st.start = ifTok.start
+        st.end = endOff
+        st.expr = cond
+        st.thenStmt = thenStmt
+        st.elseStmt = elseStmt
+        p.consumeStmtSemicolon(st)
+        st
+    }
+
+    func parseWhileStmt(p: *Parser) *StmtNode {
+        wTok := p.advance()
+        cond := p.parseCondExpr()
+        if p.atKind(lexer.TOK_COLON) {
+            p.advance()
+        }
+        let body: ?*StmtNode = null
+        if p.atKind(lexer.TOK_LBRACE) {
+            body = p.parseBlockStmt()
+        } else {
+            p.addErr(p.cur(), "E0018", "expected '{' to start while body")
+        }
+        st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        st.kind = STMT_WHILE
+        st.start = wTok.start
+        st.end = if body != null : body.end ?: wTok.end
+        st.expr = cond
+        st.thenStmt = body
+        p.consumeStmtSemicolon(st)
+        st
+    }
+
+    func parseForStmt(p: *Parser) *StmtNode {
+        fTok := p.advance()
+        let varName: string = ""
+        let varStart: usize = fTok.end
+        let varEnd: usize = fTok.end
+        if p.atKind(lexer.TOK_IDENT) {
+            vt := p.advance()
+            varName = vt.lexeme
+            varStart = vt.start
+            varEnd = vt.end
+        } else {
+            p.addErr(p.cur(), "E0018", "expected loop variable after 'for'")
+        }
+        if p.atKind(lexer.TOK_IN) {
+            p.advance()
+        } else {
+            p.addErr(p.cur(), "E0018", "expected 'in' in for-in loop")
+        }
+        prevAllow := p.allowStructLit
+        p.allowStructLit = false
+        iterExpr := p.parseExpr(PREC_LOWEST)
+        p.allowStructLit = prevAllow
+        if p.atKind(lexer.TOK_COLON) {
+            p.advance()
+        }
+        let body: ?*StmtNode = null
+        if p.atKind(lexer.TOK_LBRACE) {
+            body = p.parseBlockStmt()
+        } else {
+            p.addErr(p.cur(), "E0018", "expected '{' to start for body")
+        }
+        st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        st.kind = STMT_FOR
+        st.name = varName
+        st.nameStart = varStart
+        st.nameEnd = varEnd
+        st.start = fTok.start
+        st.end = if body != null : body.end ?: fTok.end
+        st.expr = iterExpr
+        st.thenStmt = body
+        p.consumeStmtSemicolon(st)
+        st
+    }
+
+    func parseStatement(p: *Parser) ?*StmtNode {
+        k := p.cur().kind
+        if k == lexer.TOK_SEMICOLON {
+            return p.makeSemiStmt(p.advance())
+        }
+        if k == lexer.TOK_LBRACE {
+            st := p.parseBlockStmt()
+            p.consumeStmtSemicolon(st)
+            return st
+        }
+        if k == lexer.TOK_LET || k == lexer.TOK_CONST {
+            return p.parseLetOrConstStmt(false, "")
+        }
+        if k == lexer.TOK_PUB {
+            pubTok := p.advance()
+            if p.atKind(lexer.TOK_LET) || p.atKind(lexer.TOK_CONST) {
+                return p.parseLetOrConstStmt(true, pubTok.doc)
+            }
+            if p.atKind(lexer.TOK_IDENT) && (p.peekKind(lexer.TOK_ASSIGN) || p.peekKind(lexer.TOK_CONST_ASSIGN)) {
+                return p.parseShortVarDecl(true, pubTok.doc)
+            }
+            p.addErr(pubTok, "E0019", "'pub' is only allowed on top-level declarations or struct fields")
+            return null
+        }
+        if k == lexer.TOK_RETURN {
+            rt := p.advance()
+            let val: ?*ExprNode = null
+            if !p.atKind(lexer.TOK_SEMICOLON) && !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) && !p.atKind(lexer.TOK_ELSE) && p.cur().line == rt.line {
+                val = p.parseExpr(PREC_LOWEST)
+            }
+            st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            st.kind = STMT_RETURN
+            st.start = rt.start
+            st.end = if val != null : val.end ?: rt.end
+            st.expr = val
+            p.consumeStmtSemicolon(st)
+            return st
+        }
+        if k == lexer.TOK_IF {
+            return p.parseIfStmt()
+        }
+        if k == lexer.TOK_WHILE {
+            return p.parseWhileStmt()
+        }
+        if k == lexer.TOK_FOR {
+            return p.parseForStmt()
+        }
+        if k == lexer.TOK_BREAK {
+            bt := p.advance()
+            st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            st.kind = STMT_BREAK
+            st.start = bt.start
+            st.end = bt.end
+            p.consumeStmtSemicolon(st)
+            return st
+        }
+        if k == lexer.TOK_CONTINUE {
+            ct := p.advance()
+            st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            st.kind = STMT_CONTINUE
+            st.start = ct.start
+            st.end = ct.end
+            p.consumeStmtSemicolon(st)
+            return st
+        }
+        if k == lexer.TOK_IDENT && (p.peekKind(lexer.TOK_ASSIGN) || p.peekKind(lexer.TOK_CONST_ASSIGN)) {
+            return p.parseShortVarDecl(false, "")
+        }
+        if k == lexer.TOK_IDENT && p.peekKind(lexer.TOK_COLON) {
+            nt := p.advance()
+            p.advance()
+            p.addErrFix(nt.start, nt.end, "E0017", "typed declaration requires 'let' or 'const'", "Add 'let' keyword", nt.start, nt.start, "let ")
+            let ty: ?*TypeNode = if p.isTypeStart() : p.parseType() ?: null
+            let val: ?*ExprNode = null
+            if p.atKind(lexer.TOK_ASSIGN_SINGLE) || p.atKind(lexer.TOK_ASSIGN) || p.atKind(lexer.TOK_CONST_ASSIGN) {
+                p.advance()
+                val = p.parseExpr(PREC_LOWEST)
+            }
+            st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            st.kind = STMT_LET
+            st.name = nt.lexeme
+            st.nameStart = nt.start
+            st.nameEnd = nt.end
+            st.start = nt.start
+            st.end = if val != null : val.end ?: nt.end
+            st.isMut = true
+            st.ty = ty
+            st.expr = val
+            p.consumeStmtSemicolon(st)
+            return st
+        }
+
+        lhs := p.parseExpr(PREC_LOWEST)
+        if lhs == null {
+            if !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                p.advance()
+            }
+            return null
+        }
+        if p.atKind(lexer.TOK_ASSIGN_SINGLE) {
+            p.advance()
+            rhs := p.parseExpr(PREC_LOWEST)
+            st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            st.kind = STMT_ASSIGN
+            st.start = lhs.start
+            st.end = if rhs != null : rhs.end ?: lhs.end
+            st.target = lhs
+            st.expr = rhs
+            p.consumeStmtSemicolon(st)
+            return st
+        }
+        if p.atKind(lexer.TOK_ASSIGN) || p.atKind(lexer.TOK_CONST_ASSIGN) {
+            op := p.advance()
+            ftitle := makeDeclFixStr(p.arena, "Replace '", op.lexeme, "' with '='")
+            p.addErrFix(op.start, op.end, "E0019", "use '=' to assign to an existing target (':=' and ':==' are only for declarations)", ftitle, op.start, op.end, "=")
+            rhs := p.parseExpr(PREC_LOWEST)
+            st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            st.kind = STMT_ASSIGN
+            st.start = lhs.start
+            st.end = if rhs != null : rhs.end ?: lhs.end
+            st.target = lhs
+            st.expr = rhs
+            p.consumeStmtSemicolon(st)
+            return st
+        }
+        st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+        st.kind = STMT_EXPR
+        st.start = lhs.start
+        st.end = lhs.end
+        st.expr = lhs
+        p.consumeStmtSemicolon(st)
+        st
+    }
+
+    func parseArgList(p: *Parser) *arena_util.ArenaList {
+        args := arena_util.newArenaList(p.arena, 4)
+        p.advance() // '('
+        prevAllow := p.allowStructLit
+        p.allowStructLit = true
+        while !p.atKind(lexer.TOK_RPAREN) && !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            if p.atKind(lexer.TOK_COMMA) {
+                p.advance()
+                continue
+            }
+            let aname: string = ""
+            if p.atKind(lexer.TOK_IDENT) && p.peekKind(lexer.TOK_COLON) {
+                at := p.advance()
+                p.advance()
+                aname = at.lexeme
+            }
+            e := p.parseExpr(PREC_LOWEST)
+            if e != null {
+                let ep: *ExprNode = e
+                ep.argName = aname
+                args.push(ep as *u8)
+            }
+            if p.atKind(lexer.TOK_COMMA) {
+                p.advance()
+            } else if !p.atKind(lexer.TOK_RPAREN) {
+                p.addErr(p.cur(), "E0020", "expected ',' or ')' in argument list")
+                break
+            }
+            if p.idx == before {
+                p.advance()
+            }
+        }
+        p.allowStructLit = prevAllow
+        if p.atKind(lexer.TOK_RPAREN) {
+            p.advance()
+        } else {
+            p.addErr(p.cur(), "E0020", "expected ')' closing argument list")
+        }
+        args
+    }
+
+    func parseStructLit(p: *Parser, ty: *TypeNode, startOff: usize) *ExprNode {
+        p.advance() // '{'
+        inits := arena_util.newArenaList(p.arena, 8)
+        while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            if p.atKind(lexer.TOK_COMMA) {
+                p.advance()
+                continue
+            }
+            if !p.atKind(lexer.TOK_IDENT) {
+                p.addErr(p.cur(), "E0021", "expected field name in struct literal")
+                break
+            }
+            ft := p.advance()
+            let val: ?*ExprNode = null
+            if p.atKind(lexer.TOK_COLON) {
+                p.advance()
+                val = p.parseExpr(PREC_LOWEST)
+            } else {
+                p.addErr(p.cur(), "E0021", "expected ':' after field name in struct literal")
+            }
+            fi := arena_util.arenaAllocRaw(p.arena, sizeof(FieldInitNode)) as *FieldInitNode
+            fi.name = ft.lexeme
+            fi.nameStart = ft.start
+            fi.nameEnd = ft.end
+            fi.val = val
+            inits.push(fi as *u8)
+            if p.atKind(lexer.TOK_COMMA) {
+                p.advance()
+            } else if !p.atKind(lexer.TOK_RBRACE) {
+                p.addErr(p.cur(), "E0021", "expected ',' or '}' in struct literal")
+                break
+            }
+            if p.idx == before {
+                p.advance()
+            }
+        }
+        let endOff: usize = p.cur().end
+        if p.atKind(lexer.TOK_RBRACE) {
+            rb := p.advance()
+            endOff = rb.end
+        } else {
+            p.addErr(p.cur(), "E0021", "unclosed struct literal")
+        }
+        e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+        e.kind = EXPR_STRUCT_LIT
+        e.start = startOff
+        e.end = endOff
+        e.ty = ty
+        e.args = inits
+        e
+    }
+
+    func parseIfExpr(p: *Parser) *ExprNode {
+        ifTok := p.advance()
+        cond := p.parseCondExpr()
+        if p.atKind(lexer.TOK_COLON) {
+            p.advance()
+        } else {
+            p.addErr(p.cur(), "E0022", "expected ':' after condition in inline if expression")
+        }
+        thenExpr := p.parseExpr(PREC_LOWEST)
+        let elseExpr: ?*ExprNode = null
+        let endOff: usize = if thenExpr != null : thenExpr.end ?: ifTok.end
+        if p.atKind(lexer.TOK_ELVIS) || p.atKind(lexer.TOK_QUESTION) || p.atKind(lexer.TOK_ELSE) {
+            let wasElvis: bool = p.atKind(lexer.TOK_ELVIS)
+            p.advance()
+            elseExpr = p.parseExpr(PREC_LOWEST)
+            if elseExpr != null {
+                endOff = elseExpr.end
+            }
+            if wasElvis && p.atKind(lexer.TOK_QUESTION) {
+                p.advance()
+                fbExpr := p.parseExpr(PREC_LOWEST)
+                if fbExpr != null {
+                    endOff = fbExpr.end
+                }
+            }
+        }
+        e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+        e.kind = EXPR_IF
+        e.start = ifTok.start
+        e.end = endOff
+        e.cond = cond
+        e.left = thenExpr
+        e.right = elseExpr
+        e
+    }
+
+    func parseMatchExpr(p: *Parser) *ExprNode {
+        mTok := p.advance()
+        prevAllow := p.allowStructLit
+        p.allowStructLit = false
+        target := p.parseExpr(PREC_LOWEST)
+        p.allowStructLit = prevAllow
+
+        arms := arena_util.newArenaList(p.arena, 8)
+        if !p.atKind(lexer.TOK_LBRACE) {
+            p.addErr(p.cur(), "E0023", "expected '{' after match target")
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            e.kind = EXPR_MATCH
+            e.start = mTok.start
+            e.end = p.cur().end
+            e.left = target
+            e.args = arms
+            return e
+        }
+        p.advance()
+        while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            if p.atKind(lexer.TOK_COMMA) || p.atKind(lexer.TOK_SEMICOLON) {
+                p.advance()
+                continue
+            }
+            arm := arena_util.arenaAllocRaw(p.arena, sizeof(MatchArmNode)) as *MatchArmNode
+            arm.binds = arena_util.newArenaList(p.arena, 4)
+            arm.start = p.cur().start
+
+            if p.atKind(lexer.TOK_IDENT) && p.cur().lexeme == "_" {
+                arm.isWildcard = true
+                p.advance()
+            } else if p.atKind(lexer.TOK_INT) || p.atKind(lexer.TOK_STRING) || p.atKind(lexer.TOK_CHAR) ||
+                      p.atKind(lexer.TOK_TRUE) || p.atKind(lexer.TOK_FALSE) || p.atKind(lexer.TOK_MINUS) {
+                arm.patLit = p.parsePrefix()
+            } else if p.atKind(lexer.TOK_IDENT) {
+                id1 := p.advance()
+                if p.atKind(lexer.TOK_DOT) && p.peekKind(lexer.TOK_IDENT) {
+                    p.advance()
+                    id2 := p.advance()
+                    arm.enumName = id1.lexeme
+                    arm.variantName = id2.lexeme
+                    if p.atKind(lexer.TOK_DOT) && p.peekKind(lexer.TOK_IDENT) {
+                        p.advance()
+                        id3 := p.advance()
+                        arm.enumName = id2.lexeme
+                        arm.variantName = id3.lexeme
+                    }
+                } else {
+                    arm.variantName = id1.lexeme
+                }
+                if p.atKind(lexer.TOK_LPAREN) {
+                    p.advance()
+                    while !p.atKind(lexer.TOK_RPAREN) && !p.atKind(lexer.TOK_EOF) {
+                        if p.atKind(lexer.TOK_IDENT) {
+                            bt := p.advance()
+                            mb := arena_util.arenaAllocRaw(p.arena, sizeof(MatchBind)) as *MatchBind
+                            mb.name = bt.lexeme
+                            mb.start = bt.start
+                            mb.end = bt.end
+                            arm.binds.push(mb as *u8)
+                        }
+                        if p.atKind(lexer.TOK_COMMA) {
+                            p.advance()
+                        } else {
+                            break
+                        }
+                    }
+                    if p.atKind(lexer.TOK_RPAREN) { p.advance() }
+                } else if p.atKind(lexer.TOK_LBRACE) {
+                    p.advance()
+                    while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                        if p.atKind(lexer.TOK_IDENT) {
+                            ft := p.advance()
+                            let bt: *lexer.Token = ft
+                            if p.atKind(lexer.TOK_COLON) {
+                                p.advance()
+                                if p.atKind(lexer.TOK_IDENT) {
+                                    bt = p.advance()
+                                }
+                            }
+                            mb := arena_util.arenaAllocRaw(p.arena, sizeof(MatchBind)) as *MatchBind
+                            mb.name = bt.lexeme
+                            mb.start = bt.start
+                            mb.end = bt.end
+                            arm.binds.push(mb as *u8)
+                        }
+                        if p.atKind(lexer.TOK_COMMA) {
+                            p.advance()
+                        } else {
+                            break
+                        }
+                    }
+                    if p.atKind(lexer.TOK_RBRACE) { p.advance() }
+                }
+            } else {
+                p.addErr(p.cur(), "E0023", "unexpected token in match pattern")
+                p.advance()
+            }
+
+            if p.atKind(lexer.TOK_FAT_ARROW) {
+                p.advance()
+            } else {
+                p.addErr(p.cur(), "E0023", "expected '=>' in match arm")
+            }
+
+            if p.atKind(lexer.TOK_LBRACE) {
+                arm.body = p.parseBlockStmt()
+            } else if p.atKind(lexer.TOK_RETURN) || p.atKind(lexer.TOK_BREAK) || p.atKind(lexer.TOK_CONTINUE) {
+                arm.body = p.parseStatement()
+            } else {
+                ex := p.parseExpr(PREC_LOWEST)
+                if ex != null {
+                    st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+                    st.kind = STMT_EXPR
+                    st.start = ex.start
+                    st.end = ex.end
+                    st.expr = ex
+                    arm.body = st
+                }
+            }
+            arm.end = p.cur().start
+            arms.push(arm as *u8)
+            if p.atKind(lexer.TOK_COMMA) || p.atKind(lexer.TOK_SEMICOLON) {
+                p.advance()
+            }
+            if p.idx == before {
+                p.advance()
+            }
+        }
+        let endOff: usize = p.cur().end
+        if p.atKind(lexer.TOK_RBRACE) {
+            rb := p.advance()
+            endOff = rb.end
+        } else {
+            p.addErr(p.cur(), "E0023", "unclosed match expression")
+        }
+        e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+        e.kind = EXPR_MATCH
+        e.start = mTok.start
+        e.end = endOff
+        e.left = target
+        e.args = arms
+        e
+    }
+
+    func parsePrefix(p: *Parser) ?*ExprNode {
+        tok := p.cur()
+        if tok.kind == lexer.TOK_IDENT {
+            if tok.lexeme == "sizeof" && p.peekKind(lexer.TOK_LPAREN) {
+                p.advance()
+                p.advance() // '('
+                ty := p.parseType()
+                endOff := if p.atKind(lexer.TOK_RPAREN) : p.advance().end ?: p.cur().end
+                e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                e.kind = EXPR_SIZEOF
+                e.start = tok.start
+                e.end = endOff
+                e.ty = ty
+                return e
+            }
+            if p.allowStructLit && p.peekKind(lexer.TOK_LBRACE) {
+                p.advance()
+                tn := arena_util.arenaAllocRaw(p.arena, sizeof(TypeNode)) as *TypeNode
+                tn.kind = TY_NAMED
+                tn.name = tok.lexeme
+                tn.start = tok.start
+                tn.end = tok.end
+                return p.parseStructLit(tn, tok.start)
+            }
+            p.advance()
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            e.kind = EXPR_IDENT
+            e.text = tok.lexeme
+            e.start = tok.start
+            e.end = tok.end
+            e.nameStart = tok.start
+            e.nameEnd = tok.end
+            return e
+        }
+        if tok.kind == lexer.TOK_INT || tok.kind == lexer.TOK_FLOAT || tok.kind == lexer.TOK_STRING ||
+           tok.kind == lexer.TOK_CHAR || tok.kind == lexer.TOK_TRUE || tok.kind == lexer.TOK_FALSE ||
+           tok.kind == lexer.TOK_NULL {
+            p.advance()
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            if tok.kind == lexer.TOK_INT { e.kind = EXPR_INT }
+            else if tok.kind == lexer.TOK_FLOAT { e.kind = EXPR_FLOAT }
+            else if tok.kind == lexer.TOK_STRING { e.kind = EXPR_STRING }
+            else if tok.kind == lexer.TOK_CHAR { e.kind = EXPR_CHAR }
+            else if tok.kind == lexer.TOK_TRUE || tok.kind == lexer.TOK_FALSE { e.kind = EXPR_BOOL }
+            else { e.kind = EXPR_NULL }
+            e.text = tok.lexeme
+            e.start = tok.start
+            e.end = tok.end
+            return e
+        }
+        if tok.kind == lexer.TOK_BANG || tok.kind == lexer.TOK_MINUS || tok.kind == lexer.TOK_TILDE ||
+           tok.kind == lexer.TOK_AMPERSAND || tok.kind == lexer.TOK_ASTERISK {
+            p.advance()
+            right := p.parseExpr(PREC_PREFIX)
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            e.kind = EXPR_PREFIX
+            e.op = tok.lexeme
+            e.start = tok.start
+            e.end = if right != null : right.end ?: tok.end
+            e.right = right
+            return e
+        }
+        if tok.kind == lexer.TOK_LPAREN {
+            p.advance()
+            prevAllow := p.allowStructLit
+            p.allowStructLit = true
+            inner := p.parseExpr(PREC_LOWEST)
+            p.allowStructLit = prevAllow
+            if p.atKind(lexer.TOK_RPAREN) {
+                rp := p.advance()
+                if inner != null {
+                    inner.end = rp.end
+                    p.lastGroupedExpr = inner
+                    p.lastParenStart = tok.start
+                    p.lastParenEnd = rp.end
+                }
+            } else {
+                p.addErr(p.cur(), "E0020", "expected ')'")
+            }
+            return inner
+        }
+        if tok.kind == lexer.TOK_LBRACKET {
+            p.advance()
+            elems := arena_util.newArenaList(p.arena, 8)
+            prevAllow := p.allowStructLit
+            p.allowStructLit = true
+            while !p.atKind(lexer.TOK_RBRACKET) && !p.atKind(lexer.TOK_EOF) {
+                before := p.idx
+                if p.atKind(lexer.TOK_COMMA) {
+                    p.advance()
+                    continue
+                }
+                el := p.parseExpr(PREC_LOWEST)
+                if el != null {
+                    elems.push(el as *u8)
+                }
+                if p.atKind(lexer.TOK_COMMA) {
+                    p.advance()
+                } else if !p.atKind(lexer.TOK_RBRACKET) {
+                    p.addErr(p.cur(), "E0020", "expected ',' or ']' in array literal")
+                    break
+                }
+                if p.idx == before {
+                    p.advance()
+                }
+            }
+            p.allowStructLit = prevAllow
+            endOff := if p.atKind(lexer.TOK_RBRACKET) : p.advance().end ?: p.cur().end
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            e.kind = EXPR_ARRAY
+            e.start = tok.start
+            e.end = endOff
+            e.args = elems
+            return e
+        }
+        if tok.kind == lexer.TOK_IF {
+            return p.parseIfExpr()
+        }
+        if tok.kind == lexer.TOK_MATCH {
+            return p.parseMatchExpr()
+        }
+        if tok.kind == lexer.TOK_FUNC {
+            p.advance()
+            fn := arena_util.arenaAllocRaw(p.arena, sizeof(FuncDecl)) as *FuncDecl
+            fn.params = arena_util.newArenaList(p.arena, 4)
+            fn.start = tok.start
+            if p.atKind(lexer.TOK_LPAREN) {
+                p.advance()
+                while !p.atKind(lexer.TOK_RPAREN) && !p.atKind(lexer.TOK_EOF) {
+                    bp := p.idx
+                    if p.atKind(lexer.TOK_COMMA) {
+                        p.advance()
+                        continue
+                    }
+                    if p.atKind(lexer.TOK_LBRACE) { break }
+                    if !p.atKind(lexer.TOK_IDENT) {
+                        p.addErr(p.cur(), "E0014", "expected parameter name")
+                        p.advance()
+                        continue
+                    }
+                    pt := p.advance()
+                    let pty: ?*TypeNode = null
+                    if p.atKind(lexer.TOK_COLON) {
+                        p.advance()
+                        pty = p.parseType()
+                    } else {
+                        p.addErr(p.cur(), "E0014", "expected ':' after parameter name")
+                    }
+                    pd := arena_util.arenaAllocRaw(p.arena, sizeof(ParamDecl)) as *ParamDecl
+                    pd.name = pt.lexeme
+                    pd.nameStart = pt.start
+                    pd.nameEnd = pt.end
+                    pd.ty = pty
+                    fn.params.push(pd as *u8)
+                    if p.atKind(lexer.TOK_COMMA) { p.advance() }
+                    if p.idx == bp { p.advance() }
+                }
+                if p.atKind(lexer.TOK_RPAREN) { p.advance() }
+                else { p.addErr(p.cur(), "E0014", "expected ')' after lambda parameters") }
+            } else {
+                p.addErr(p.cur(), "E0014", "expected '(' in function expression")
+            }
+            if !p.atKind(lexer.TOK_LBRACE) && !p.atKind(lexer.TOK_EOF) && p.isTypeStart() {
+                fn.retTy = p.parseType()
+            }
+            if p.atKind(lexer.TOK_LBRACE) {
+                fn.body = p.parseBlockStmt()
+            } else {
+                p.addErr(p.cur(), "E0014", "expected '{' beginning lambda body")
+            }
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            e.kind = EXPR_FUNC
+            e.fnDecl = fn
+            e.start = tok.start
+            e.end = if fn.body != null : fn.body.end ?: p.cur().end
+            return e
+        }
+        if tok.kind == lexer.TOK_PANIC {
+            p.advance()
+            let args: *arena_util.ArenaList = arena_util.newArenaList(p.arena, 2)
+            let endOff: usize = tok.end
+            if p.atKind(lexer.TOK_LPAREN) {
+                args = p.parseArgList()
+                endOff = p.cur().start
+            } else {
+                p.addErr(p.cur(), "E0020", "expected '(' after 'panic'")
+            }
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            e.kind = EXPR_PANIC
+            e.start = tok.start
+            e.end = endOff
+            e.args = args
+            return e
+        }
+
+        p.addErr(tok, "E0024", "expected expression")
+        null
+    }
+
+    func parseExpr(p: *Parser, minPrec: i32) ?*ExprNode {
+        if p.depth >= MAX_PARSE_DEPTH {
+            p.addErr(p.cur(), "E0024", "maximum expression nesting depth exceeded")
+            p.advance()
+            return null
+        }
+        p.depth = p.depth + 1
+        let left: ?*ExprNode = p.parsePrefix()
+        if left == null {
+            p.depth = p.depth - 1
+            return null
+        }
+
+        while !p.atKind(lexer.TOK_EOF) {
+            curTok := p.cur()
+            if p.idx > 0 {
+                prevTok := p.tokens.get(p.idx - 1) as *lexer.Token
+                if curTok.line > prevTok.line {
+                    if curTok.kind == lexer.TOK_ASTERISK || curTok.kind == lexer.TOK_MINUS || curTok.kind == lexer.TOK_AMPERSAND || curTok.kind == lexer.TOK_TILDE || curTok.kind == lexer.TOK_LPAREN || curTok.kind == lexer.TOK_LBRACKET {
+                        break
+                    }
+                }
+            }
+            prec := tokenPrec(curTok.kind)
+            if prec <= minPrec {
+                break
+            }
+            if left == null {
+                break
+            }
+            let curLeft: *ExprNode = left
+
+            if curTok.kind == lexer.TOK_LPAREN {
+                args := p.parseArgList()
+                e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                e.kind = EXPR_CALL
+                e.start = curLeft.start
+                e.end = p.cur().start
+                e.left = curLeft
+                e.args = args
+                left = e
+                continue
+            }
+            if curTok.kind == lexer.TOK_DOT {
+                dotTok := p.advance()
+                if p.atKind(lexer.TOK_IDENT) {
+                    ft := p.advance()
+                    if p.allowStructLit && p.atKind(lexer.TOK_LBRACE) && curLeft.kind == EXPR_IDENT {
+                        tn := arena_util.arenaAllocRaw(p.arena, sizeof(TypeNode)) as *TypeNode
+                        tn.kind = TY_NAMED
+                        tn.pkg = curLeft.text
+                        tn.name = ft.lexeme
+                        tn.start = curLeft.start
+                        tn.end = ft.end
+                        left = p.parseStructLit(tn, curLeft.start)
+                        continue
+                    }
+                    e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                    e.kind = EXPR_FIELD
+                    e.left = curLeft
+                    e.text = ft.lexeme
+                    e.start = curLeft.start
+                    e.end = ft.end
+                    e.nameStart = ft.start
+                    e.nameEnd = ft.end
+                    left = e
+                    continue
+                }
+                // Error-resilient incomplete dot access (e.g., "obj." while typing!)
+                p.addErr(dotTok, "E0025", "expected field or method name after '.'")
+                e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                e.kind = EXPR_FIELD
+                e.left = curLeft
+                e.text = ""
+                e.start = curLeft.start
+                e.end = dotTok.end
+                e.nameStart = dotTok.end
+                e.nameEnd = dotTok.end
+                left = e
+                break
+            }
+            if curTok.kind == lexer.TOK_LBRACKET {
+                p.advance()
+                idxExpr := p.parseExpr(PREC_LOWEST)
+                endOff := if p.atKind(lexer.TOK_RBRACKET) : p.advance().end ?: p.cur().end
+                e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                e.kind = EXPR_INDEX
+                e.left = curLeft
+                e.right = idxExpr
+                e.start = curLeft.start
+                e.end = endOff
+                left = e
+                continue
+            }
+            if curTok.kind == lexer.TOK_AS {
+                p.advance()
+                ty := p.parseType()
+                e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                e.kind = EXPR_CAST
+                e.left = curLeft
+                e.ty = ty
+                e.start = curLeft.start
+                e.end = if ty != null : ty.end ?: curTok.end
+                left = e
+                continue
+            }
+            if curTok.kind == lexer.TOK_DOTDOT {
+                p.advance()
+                right := p.parseExpr(PREC_RANGE)
+                e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+                e.kind = EXPR_RANGE
+                e.left = curLeft
+                e.right = right
+                e.start = curLeft.start
+                e.end = if right != null : right.end ?: curTok.end
+                left = e
+                continue
+            }
+
+            opTok := p.advance()
+            right := p.parseExpr(prec)
+            e := arena_util.arenaAllocRaw(p.arena, sizeof(ExprNode)) as *ExprNode
+            e.kind = EXPR_INFIX
+            e.op = opTok.lexeme
+            e.left = curLeft
+            e.right = right
+            e.start = curLeft.start
+            e.end = if right != null : right.end ?: opTok.end
+            left = e
+        }
+        p.depth = p.depth - 1
+        left
+    }
+
+    func parseTopDecl(p: *Parser, prog: *Program, isPub: bool, doc: string) bool {
+        k := p.cur().kind
+        if k == lexer.TOK_STRUCT {
+            prog.structs.push(p.parseStructDecl(isPub, doc) as *u8)
+            return true
+        }
+        if k == lexer.TOK_ENUM {
+            prog.enums.push(p.parseEnumDecl(isPub, doc) as *u8)
+            return true
+        }
+        if k == lexer.TOK_IMPL {
+            prog.impls.push(p.parseImplDecl(isPub) as *u8)
+            return true
+        }
+        if k == lexer.TOK_FUNC {
+            prog.funcs.push(p.parseFuncDecl(isPub, false, "", doc) as *u8)
+            return true
+        }
+        if k == lexer.TOK_EXTERN {
+            p.parseExternDecl(prog, isPub, doc)
+            return true
+        }
+        if k == lexer.TOK_AT {
+            atTok := p.advance()
+            let attrDoc: string = if bytes.strLen(doc) > 0 : doc ?: atTok.doc
+            let attrEnd: usize = atTok.end
+            if p.atKind(lexer.TOK_IDENT) && p.cur().lexeme == "test" {
+                idTok := p.advance()
+                attrEnd = idTok.end
+            } else {
+                p.addErr(p.cur(), "E0026", "expected attribute name 'test' after '@'")
+            }
+            let fnPub: bool = isPub
+            if p.atKind(lexer.TOK_PUB) {
+                p.advance()
+                fnPub = true
+            }
+            if p.atKind(lexer.TOK_FUNC) {
+                fn := p.parseFuncDecl(fnPub, false, "", attrDoc)
+                fn.isTest = true
+                fn.testStart = atTok.start
+                fn.testEnd = attrEnd
+                prog.funcs.push(fn as *u8)
+                return true
+            }
+            p.addErr(p.cur(), "E0026", "expected 'func' after '@test' attribute")
+            return false
+        }
+        if k == lexer.TOK_LET || k == lexer.TOK_CONST {
+            st := p.parseLetOrConstStmt(isPub, doc)
+            if st != null {
+                prog.stmts.push(st as *u8)
+            }
+            return true
+        }
+        if k == lexer.TOK_IDENT && (p.peekKind(lexer.TOK_ASSIGN) || p.peekKind(lexer.TOK_CONST_ASSIGN)) {
+            prog.stmts.push(p.parseShortVarDecl(isPub, doc) as *u8)
+            return true
+        }
+        if k == lexer.TOK_IDENT && p.peekKind(lexer.TOK_COLON) {
+            nt := p.advance()
+            p.advance()
+            p.addErrFix(nt.start, nt.end, "E0017", "typed declaration requires 'let' or 'const'", "Add 'let' keyword", nt.start, nt.start, "let ")
+            let ty: ?*TypeNode = if p.isTypeStart() : p.parseType() ?: null
+            let val: ?*ExprNode = null
+            if p.atKind(lexer.TOK_ASSIGN_SINGLE) || p.atKind(lexer.TOK_ASSIGN) || p.atKind(lexer.TOK_CONST_ASSIGN) {
+                p.advance()
+                val = p.parseExpr(PREC_LOWEST)
+            }
+            st := arena_util.arenaAllocRaw(p.arena, sizeof(StmtNode)) as *StmtNode
+            st.kind = STMT_LET
+            st.name = nt.lexeme
+            st.nameStart = nt.start
+            st.nameEnd = nt.end
+            st.start = nt.start
+            st.end = if val != null : val.end ?: nt.end
+            st.isMut = true
+            st.isPub = isPub
+            st.ty = ty
+            st.expr = val
+            p.consumeStmtSemicolon(st)
+            prog.stmts.push(st as *u8)
+            return true
+        }
+        p.addErr(p.cur(), "E0026", "unexpected top-level token")
+        false
+    }
+}
+
+pub {
+    func parse(arena: *mem.Arena, lexRes: lexer.LexResult) *Program {
+        prog := arena_util.arenaAllocRaw(arena, sizeof(Program)) as *Program
+        prog.imports = arena_util.newArenaList(arena, 8)
+        prog.structs = arena_util.newArenaList(arena, 16)
+        prog.enums = arena_util.newArenaList(arena, 8)
+        prog.impls = arena_util.newArenaList(arena, 16)
+        prog.funcs = arena_util.newArenaList(arena, 32)
+        prog.stmts = arena_util.newArenaList(arena, 16)
+        prog.diags = lexRes.diags
+        prog.tokens = lexRes.tokens
+
+        let p: Parser = Parser{
+            arena: arena,
+            tokens: lexRes.tokens,
+            diags: lexRes.diags,
+            idx: 0,
+            allowStructLit: true,
+            depth: 0,
+            lastGroupedExpr: null,
+            lastParenStart: 0,
+            lastParenEnd: 0
+        }
+
+        while !p.atKind(lexer.TOK_EOF) {
+            before := p.idx
+            k := p.cur().kind
+            if k == lexer.TOK_SEMICOLON {
+                prog.stmts.push(p.makeSemiStmt(p.advance()) as *u8)
+                continue
+            }
+            if k == lexer.TOK_IMPORT {
+                p.parseImportStmt(prog)
+            } else if k == lexer.TOK_PUB {
+                pubTok := p.advance()
+                if p.atKind(lexer.TOK_LBRACE) {
+                    p.advance()
+                    while !p.atKind(lexer.TOK_RBRACE) && !p.atKind(lexer.TOK_EOF) {
+                        b2 := p.idx
+                        if p.atKind(lexer.TOK_SEMICOLON) {
+                            prog.stmts.push(p.makeSemiStmt(p.advance()) as *u8)
+                            continue
+                        }
+                        if !p.parseTopDecl(prog, true, "") {
+                            p.syncTop(true)
+                        }
+                        if p.idx == b2 {
+                            p.advance()
+                        }
+                    }
+                    if p.atKind(lexer.TOK_RBRACE) {
+                        p.advance()
+                    } else {
+                        p.addErr(p.cur(), "E0026", "unclosed 'pub { ... }' block")
+                    }
+                } else if p.atKind(lexer.TOK_IMPORT) {
+                    p.addErr(pubTok, "E0026", "imports cannot be marked 'pub'")
+                    p.parseImportStmt(prog)
+                } else if !p.parseTopDecl(prog, true, pubTok.doc) {
+                    p.syncTop(false)
+                }
+            } else {
+                if !p.parseTopDecl(prog, false, "") {
+                    p.syncTop(false)
+                }
+            }
+            if p.idx == before {
+                p.advance()
+            }
+        }
+        prog
+    }
+}
